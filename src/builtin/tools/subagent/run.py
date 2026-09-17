@@ -24,6 +24,7 @@ from _runtime.llm_runtime import generate_llm_text
 from _runtime.tool_runtime import emit_result, failure, success, normalize_optional
 from _runtime.engine.executor import AgentNodeExecutor
 from _runtime.engine.model import WorkflowNode
+from _runtime.execution_policy import PolicyObservation
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Autonomous sub-agent tool.")
@@ -33,6 +34,7 @@ def main() -> None:
     parser.add_argument("--allowed-tools", default="")
     parser.add_argument("--provider", default="")
     parser.add_argument("--model", default="")
+    parser.add_argument("--confirm", action="store_true", help="Pass through an actual caller confirmation grant")
     args = parser.parse_args()
 
     goal = args.goal
@@ -62,14 +64,15 @@ def main() -> None:
             
         if is_skill:
             # execute_skill(skill_name, args, confirmed, provider, model, tools_dir)
-            result = execute_skill(tool_name, tool_args, True, provider, model, tools_dir)
+            result = execute_skill(tool_name, tool_args, args.confirm, provider, model, tools_dir, origin="subagent")
         else:
-            result = execute_tool_dispatch(tool_name, tool_args, True, provider, model, tools_dir)
+            result = execute_tool_dispatch(tool_name, tool_args, args.confirm, provider, model, tools_dir, origin="subagent")
             
+        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        policy = data.get("policy") if isinstance(data.get("policy"), dict) else {}
         if result.get("ok"):
-            return result.get("output")
-        else:
-            return f"Error: {result.get('error')}"
+            return PolicyObservation(result.get("output") or "", policy)
+        return PolicyObservation(f"Error: {result.get('error')}", policy)
 
     # Create a dummy WorkflowNode to satisfy AgentNodeExecutor
     node = WorkflowNode(
@@ -87,7 +90,8 @@ def main() -> None:
     
     context = {
         "provider": provider,
-        "model": model
+        "model": model,
+        "confirmed": args.confirm,
     }
 
     try:

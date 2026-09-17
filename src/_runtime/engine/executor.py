@@ -1,7 +1,9 @@
 import json
+import os
 import re
 from typing import Any, Dict, Optional, Callable
 from .model import WorkflowNode
+from _runtime.execution_policy import PolicyObservation, render_untrusted_observation
 from _runtime.llm_runtime import StructuredOutputContract, validate_structured_output
 
 class NodeExecutor:
@@ -49,7 +51,7 @@ OR
             for t in trace:
                 current_prompt += f"Step {t['step']}:\nAction: {t['action']}\nReasoning: {t['reasoningSummary']}\n"
                 if "observation" in t:
-                    current_prompt += f"Observation: {t['observation']}\n"
+                    current_prompt += f"Observation: {render_untrusted_observation(t['observation'])}\n"
             
             current_prompt += f"\nNow at step {step + 1}. What is your next action?"
 
@@ -104,11 +106,17 @@ OR
                         try:
                             observation = self.execute_tool_func(tool_name, tool_input)
                         except Exception as e:
-                            observation = f"Error executing tool {tool_name}: {str(e)}"
+                            observation = PolicyObservation(
+                                f"Error executing tool {tool_name}: {str(e)}",
+                                getattr(e, "policy", None),
+                            )
                     
                     trace_item["toolName"] = tool_name
                     trace_item["toolInput"] = tool_input
                     trace_item["observation"] = observation
+                    policy = getattr(observation, "policy", None)
+                    if isinstance(policy, dict):
+                        trace_item["policy"] = policy
                     trace.append(trace_item)
                 else:
                     # Unknown action

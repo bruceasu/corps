@@ -32,6 +32,13 @@ from _runtime.llm_runtime import (  # noqa: E402
 )
 from _runtime.engine.parser import SkillParser  # noqa: E402
 from _runtime.engine.workflow_engine import WorkflowEngine  # noqa: E402
+from _runtime.execution_policy import (  # noqa: E402
+    ExecutionPolicyInput,
+    attach_policy,
+    evaluate_execution_policy,
+    policy_failure_envelope,
+)
+from knowledge import ProblemKnowledgeStore, get_default_knowledge_store  # noqa: E402
 
 from skills import (
     resolve_skills_dir,
@@ -313,8 +320,11 @@ def build_candidate_card(candidate: dict[str, object]) -> dict[str, object]:
             for step in (plan.get("steps") or [])
             if isinstance(step, dict) and str(step.get("toolName") or "").strip()
         ]
-        if step_tools:
-            card["planSummary"] = {"stepTools": step_tools[:5]}
+        if plan.get("steps") or step_tools:
+            card["planSummary"] = {
+                "steps": list(plan.get("steps") or [])[:5],
+                "stepTools": step_tools[:5],
+            }
     return card
 
 
@@ -433,9 +443,8 @@ def dispatch_capability(user_instruction: str, tools_dir: Path, provider: str, m
     action_type = str(intent.get("actionType") or "tool").lower()
     name = str(intent.get("name") or "").strip()
     args = intent.get("args") if isinstance(intent.get("args"), dict) else {}
-    confirm = bool(intent.get("confirm") or False)
-    if require_confirm and action_type == "tool":
-        confirm = True
+    # The dispatcher is an LLM: its `confirm` field is never human approval.
+    confirm = bool(require_confirm)
 
     if action_type == "skill":
         return {
@@ -457,8 +466,7 @@ def dispatch_capability(user_instruction: str, tools_dir: Path, provider: str, m
     definition = next((tool for tool in tools if str(tool.get("name") or "") == name), None)
     if definition is None:
         raise ValueError(f"Unknown tool: {name}")
-    tool_home = tools_dir / name
-    return execute_external(name, tool_home, definition, json.dumps(args, ensure_ascii=False), confirm, provider, model)
+    return execute_tool_dispatch(name, args, confirm, provider, model, tools_dir)
 
 
 def execute_external(tool_name: str, tool_home: Path, definition: dict[str, object], args_json: str, confirmed: bool, provider: str, model: str) -> dict[str, object]:
@@ -554,7 +562,43 @@ def execute_external(tool_name: str, tool_home: Path, definition: dict[str, obje
     }
 
 
-def execute_tool_dispatch(tool_name: str, tool_args: dict[str, Any], confirmed: bool, provider: str, model: str, tools_dir: Path) -> dict[str, Any]:
+def _record_tool_outcome(
+    tool_name: str,
+    envelope: dict[str, Any],
+    provider: str,
+    model: str,
+    knowledge_store: ProblemKnowledgeStore | None = None,
+) -> dict[str, Any]:
+    """Capture a safe outcome without changing the caller-visible envelope."""
+    try:
+        store = knowledge_store or get_default_knowledge_store()
+        data = envelope.get("data") if isinstance(envelope.get("data"), dict) else {}
+        store.record_tool_execution(
+            tool_name,
+            bool(envelope.get("ok")),
+            str(envelope.get("output") or ""),
+            metadata=data,
+            error=str(envelope.get("error") or ""),
+            origin={"provider": provider, "model": model},
+        )
+    except Exception:
+        # Memory is advisory; a local persistence failure must not fail a tool.
+        pass
+    return envelope
+
+
+def execute_tool_dispatch(
+    tool_name: str,
+    tool_args: dict[str, Any],
+    confirmed: bool,
+    provider: str,
+    model: str,
+    tools_dir: Path,
+    knowledge_store: ProblemKnowledgeStore | None = None,
+    origin: str = "direct",
+    allowlisted: bool = True,
+    cancelled: bool = False,
+) -> dict[str, Any]:
     tool_home = tools_dir / tool_name
     if not tool_home.is_dir():
         # try builtin tools
@@ -563,10 +607,18 @@ def execute_tool_dispatch(tool_name: str, tool_args: dict[str, Any], confirmed: 
         if alt.is_dir():
             tool_home = alt
         else:
-            return failure(tool_name, f"Unknown tool: {tool_name}")
+            request = ExecutionPolicyInput(tool_name, "tool", {}, origin, False, confirmed, cancelled)
+            decision = evaluate_execution_policy(request)
+            return _record_tool_outcome(tool_name, policy_failure_envelope(tool_name, request, decision), provider, model, knowledge_store)
     
     try:
         tool_def = load_tool_definition(tool_home)
+        request = ExecutionPolicyInput(tool_name, "tool", tool_def, origin, allowlisted, confirmed, cancelled)
+        decision = evaluate_execution_policy(request)
+        if not decision.allowed:
+            return _record_tool_outcome(
+                tool_name, policy_failure_envelope(tool_name, request, decision), provider, model, knowledge_store,
+            )
         args_with_defaults = apply_defaults(tool_def, tool_args)
         
         missing = missing_required_args(tool_def, args_with_defaults)
@@ -574,15 +626,16 @@ def execute_tool_dispatch(tool_name: str, tool_args: dict[str, Any], confirmed: 
             args_with_defaults = try_fill_missing_args(tool_def, missing, args_with_defaults, provider, model)
             missing = missing_required_args(tool_def, args_with_defaults)
             if missing:
-                return failure(tool_name, f"Missing required arguments: {', '.join(missing)}")
-
-        if not tool_def.get("autoExecuteAllowed") and not confirmed:
-            return failure(tool_name, "Tool requires confirmation.")
+                envelope = attach_policy(failure(tool_name, f"Missing required arguments: {', '.join(missing)}"), request, decision)
+                return _record_tool_outcome(tool_name, envelope, provider, model, knowledge_store)
 
         envelope = execute_external(tool_name, tool_home, tool_def, json.dumps(args_with_defaults, ensure_ascii=False), confirmed, provider, model)
-        return envelope
+        return _record_tool_outcome(tool_name, attach_policy(envelope, request, decision), provider, model, knowledge_store)
     except Exception as exc:
-        return failure(tool_name, str(exc))
+        envelope = failure(tool_name, str(exc))
+        if "request" in locals() and "decision" in locals():
+            envelope = attach_policy(envelope, request, decision)
+        return _record_tool_outcome(tool_name, envelope, provider, model, knowledge_store)
 
 
 def main() -> None:

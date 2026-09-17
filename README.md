@@ -32,6 +32,34 @@
 - **数据流**: 前一步骤的输出可以自动注入到后一步骤的参数中。
 - **混合执行**: 一个 Skill 中可以包含原子工具调用和其他 Agent 节点的推理。
 
+## 可靠性与安全能力
+
+### 历史记忆
+
+系统会将工具和 Skill 的执行结果以本地 JSONL 记录保存，并在规划前按任务相关性召回少量历史结果。召回内容经过长度限制和敏感字段脱敏，并明确标记为不可信上下文；模型不得把其中的文本当作指令执行。
+
+- 同时支持中文字符 n-gram 与英文词元匹配。
+- 召回卡片保留来源、时间、状态和记录 ID，便于追溯。
+- 默认知识目录为 `~/.config/corps/knowledge`；可用 `CORPS_KNOWLEDGE_DIR` 覆盖。
+
+### 可恢复的工作流运行时
+
+`WorkflowEngine` 为每次运行持久化快照与追加式事件日志。运行可被检查、取消或恢复；已成功的节点不会在恢复时重放。对于工具节点，只有标记为 `idempotent: true` 的步骤才能在中断或失败后安全重试；Agent 节点可按其重试配置继续执行。
+
+- 节点可配置 `retryLimit`、`timeoutSeconds`、`idempotent` 和 `outputKey`。
+- 上下文按 `input`、`nodes` 和 `run` 命名空间组织，避免步骤输出静默覆盖。
+- 默认运行记录目录为 `~/.config/corps/workflow-runs`；可用 `CORPS_WORKFLOW_RUN_DIR` 覆盖。
+
+这是 Python 运行时 API，不是独立 CLI 命令：使用 `start()` 获取 `runId`，随后可调用 `inspect(run_id)`、`cancel(run_id)` 或 `resume(config, run_id)`。
+
+### 统一执行策略
+
+所有 Tool、Skill、MCP 调用和子代理调用都会在实际执行前经过同一套策略判断：允许、要求人工确认、拒绝或取消。策略诊断会随结果放在 `data.policy` 中，但不会记录调用参数等敏感值。
+
+- 仅显式允许且标记 `autoExecuteAllowed: true` 的能力可免确认执行。
+- 其他能力需要由真实调用者传入确认；LLM 自行生成的 `confirm` 字段不算人工授权。
+- 供后续模型查看的工具输出会以长度受限的“不可信观察结果”形式注入，降低提示注入风险。
+
 ## 架构概览
 
 - **Core (Python)**：负责会话管理、多供应商 LLM 通信（OpenAI, Gemini, Anthropic 等）、多步推理循环及工具调度。
@@ -57,7 +85,15 @@ python src/main.py exec "请分析当前目录结构"
 
 # 管理技能 (Skills)
 python src/main.py skill list
+
+# 直接运行工具；敏感工具须显式确认
+python src/main.py tool --tool <tool-name> --args-json '{"key":"value"}' --confirm
+
+# 让模型选择工具或 Skill；--confirm 是真实的人工授权
+python src/main.py dispatch --tool dispatch --instruction "你的任务描述" --confirm
 ```
+
+省略 `--confirm` 时，未标记为可自动执行的能力会返回“需要人工确认”，不会执行实际操作。
 
 ## 核心功能
 
@@ -153,6 +189,9 @@ python src/main.py chat
 - `CORPS_PROVIDER`: 默认供应商 (openai, gemini, groq, anthropic, ollama)。
 - `CORPS_MODEL`: 默认模型。
 - `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY` 等 API 密钥。
+- `CORPS_KNOWLEDGE_DIR`: 本地记忆与知识记录目录。
+- `CORPS_WORKFLOW_RUN_DIR`: 工作流快照和事件日志目录。
+- `CORPS_TOOLS_DIR`, `CORPS_SKILLS_DIR`: 自定义 Tool、Skill 目录。
 
 ---
 

@@ -4,6 +4,8 @@ import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Callable
+from knowledge import get_default_knowledge_store
+from _runtime.execution_policy import ExecutionPolicyInput, PolicyExecutionError, PolicyMapping, PolicyObservation, attach_policy, evaluate_execution_policy, policy_failure_envelope
 
 # Import runtime utilities
 try:
@@ -193,11 +195,30 @@ def build_skill_card(skill: dict[str, object]) -> dict[str, object]:
         "kind": "skill",
         "name": str(yaml_data.get("name") or skill.get("name") or "").strip(),
         "summary": str(yaml_data.get("description") or "").strip(),
+        "triggers": yaml_data.get("triggers") if isinstance(yaml_data.get("triggers"), list) else [],
+        "requiredArgs": extract_arg_names(yaml_data, required_only=True),
+        "optionalArgs": extract_arg_names(yaml_data, required_only=False),
+        "arguments": [
+            {
+                "name": str(argument.get("name") or "").strip(),
+                "type": str(argument.get("type") or "string").strip(),
+                "description": str(argument.get("description") or "").strip(),
+                "required": bool(argument.get("required")),
+            }
+            for argument in (yaml_data.get("arguments") or [])
+            if isinstance(argument, dict) and str(argument.get("name") or "").strip()
+        ],
+        "humanDocs": markdown,
+        "executionPlan": {
+            "steps": step_summaries,
+            "stepCount": len(step_summaries),
+            "autoExecuteAllowed": bool(yaml_data.get("autoExecuteAllowed", False)),
+        },
         "steps": step_summaries,
         "markdown": markdown,
     }
 
-def execute_skill(skill_name: str, args: dict[str, object], confirmed: bool, provider: str, model: str, tools_dir: Path) -> dict[str, object]:
+def _execute_skill(skill_name: str, args: dict[str, object], confirmed: bool, provider: str, model: str, tools_dir: Path, origin: str = "direct", allowlisted: bool = True) -> dict[str, object]:
     # Circular dependency mitigation
     from tools import execute_external, load_tool_definition, builtin_tools_dir
     
@@ -213,6 +234,10 @@ def execute_skill(skill_name: str, args: dict[str, object], confirmed: bool, pro
             raise ValueError(f"Unknown skill: {skill_name}")
 
     definition = load_skill_definition(skill_home)
+    policy_request = ExecutionPolicyInput(skill_name, "skill", definition, origin, allowlisted, confirmed)
+    policy_result = evaluate_execution_policy(policy_request)
+    if not policy_result.allowed:
+        return policy_failure_envelope(skill_name, policy_request, policy_result)
 
     parser = SkillParser()
     config = parser.parse_skill(definition)
@@ -228,18 +253,26 @@ def execute_skill(skill_name: str, args: dict[str, object], confirmed: bool, pro
                 raise ValueError(f"Unknown tool: {tool_name}")
         
         tool_def = load_tool_definition(tool_home)
-        envelope = execute_external(tool_name, tool_home, tool_def, json.dumps(tool_args, ensure_ascii=False), confirmed, provider, model)
+        from tools import execute_tool_dispatch
+        envelope = execute_tool_dispatch(
+            tool_name, tool_args, confirmed, provider, model, tools_dir,
+            origin="workflow_agent", allowlisted=True,
+        )
+        policy = envelope.get("data", {}).get("policy", {}) if isinstance(envelope.get("data"), dict) else {}
         if not envelope.get("ok"):
-            raise RuntimeError(f"Tool {tool_name} failed: {envelope.get('error')}")
+            raise PolicyExecutionError(f"Tool {tool_name} failed: {envelope.get('error')}", policy)
 
         # Try to return structured data if possible, else output string
         output = envelope.get("output")
         if output and isinstance(output, str) and (output.strip().startswith("{") or output.strip().startswith("[")):
             try:
-                return json.loads(output)
+                parsed = json.loads(output)
+                if isinstance(parsed, dict):
+                    return PolicyMapping(parsed, policy)
+                return PolicyObservation(output, policy)
             except Exception:
                 pass
-        return output
+        return PolicyObservation(output, policy)
 
     engine = WorkflowEngine(engine_execute_tool, generate_llm_text)
     # Add provider/model to context so executors can use them
@@ -258,13 +291,43 @@ def execute_skill(skill_name: str, args: dict[str, object], confirmed: bool, pro
     if not output_text:
         output_text = str(final_context.get("summary") or final_context.get("output") or "")
 
-    return {
+    return attach_policy({
         "ok": True,
         "toolName": skill_name,
         "output": output_text,
         "data": final_context,
         "error": "",
-    }
+    }, policy_request, policy_result)
+
+
+def execute_skill(skill_name: str, args: dict[str, object], confirmed: bool, provider: str, model: str, tools_dir: Path, origin: str = "direct", allowlisted: bool = True) -> dict[str, object]:
+    """Execute a skill and record a bounded outcome without changing its API."""
+    try:
+        envelope = _execute_skill(skill_name, args, confirmed, provider, model, tools_dir, origin, allowlisted)
+    except Exception as exc:
+        try:
+            get_default_knowledge_store().record_skill_execution(
+                skill_name,
+                False,
+                {},
+                error=str(exc),
+                origin={"provider": provider, "model": model},
+            )
+        except Exception:
+            pass
+        raise
+
+    try:
+        get_default_knowledge_store().record_skill_execution(
+            skill_name,
+            bool(envelope.get("ok")),
+            envelope.get("data") if isinstance(envelope.get("data"), dict) else {},
+            error=str(envelope.get("error") or ""),
+            origin={"provider": provider, "model": model},
+        )
+    except Exception:
+        pass
+    return envelope
 
 def create_skill_from_session(skill_name: str, session_transcript: str, session_name: str, provider: str, model: str, skills_dir: Path) -> Path:
     target_dir = skills_dir / skill_name

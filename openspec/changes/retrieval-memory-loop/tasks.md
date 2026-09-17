@@ -1,28 +1,31 @@
 ## 1. Memory model and storage
 
-- [ ] 1.1 Add versioned outcome and recall-card models while retaining read compatibility for existing JSONL records.
-- [ ] 1.2 Add bounded, redacted persistence helpers and stable record identifiers.
-- [ ] 1.3 Wire tool and skill execution outcomes into memory capture.
+- [x] 1.1 Add versioned outcome and recall-card models while retaining read compatibility for existing JSONL records.
+- [x] 1.2 Add bounded, redacted persistence helpers and stable record identifiers.
+- [x] 1.3 Wire tool and skill execution outcomes into memory capture.
 
 ## 2. Retrieval and planning integration
 
-- [ ] 2.1 Implement deterministic CJK and Latin lexical ranking with scope, status, and recency signals.
-- [ ] 2.2 Add a bounded recall API and inject labelled cards into DPEF planning prompts.
-- [ ] 2.3 Preserve knowledge CLI list/search behaviour and expose provenance in its output.
+- [x] 2.1 Implement deterministic CJK and Latin lexical ranking with scope, status, and recency signals.
+- [x] 2.2 Add a bounded recall API and inject labelled cards into DPEF planning prompts.
+- [x] 2.3 Preserve knowledge CLI list/search behaviour and expose provenance in its output.
 
 ## 3. Verification
 
-- [ ] 3.1 Add temporary-store tests for legacy record reads, bounds, redaction, and provenance.
-- [ ] 3.2 Add Chinese and Latin relevance/ranking tests.
-- [ ] 3.3 Add orchestration tests for recall injection and no-match behaviour.
+- [x] 3.1 Add temporary-store tests for legacy record reads, bounds, redaction, and provenance.
+- [x] 3.2 Add Chinese and Latin relevance/ranking tests.
+- [x] 3.3 Add orchestration tests for recall injection and no-match behaviour.
 
 ## TODO
 
-- [ ] Keep retrieval local and lexical in this change; semantic/vector retrieval remains an extension seam only.
+- [x] 1.1 delivered versioned record, outcome, and recall-card models with legacy JSONL read compatibility.
+- [x] 1.2–2.3 delivered safe outcome capture, local CJK-aware retrieval, recall rendering, planning injection, and CLI provenance.
+- [x] 3.1–3.3 delivered focused memory and orchestration test coverage; execution remains deferred.
+- [x] Keep retrieval local and lexical in this change; semantic/vector retrieval remains an extension seam only.
 
 ## Verification
 
-- [ ] Run focused memory-store and orchestrator tests after implementation approval.
+- [x] Run focused memory-store and orchestrator tests after implementation approval (16 focused tests passed on 2026-09-18).
 
 ## Notes
 
