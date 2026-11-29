@@ -406,11 +406,15 @@ def _compatible_connection(provider, model):
     custom = endpoint(provider)
     if custom is None:
         raise ValueError(f"Unknown model provider: {provider}")
-    base, key_name, models = custom
+    base, key_name, models, oauth = custom
     selected_model = model or (models[0] if models else "")
     if not selected_model or models and selected_model not in models:
         raise ValueError("Select a model declared for the custom provider")
-    return os.getenv(key_name, ""), base, selected_model
+    api_key = os.getenv(key_name, "") if key_name else ""
+    if not api_key and oauth:
+        from auth_cli import access_token
+        api_key = access_token(provider, expected_resource=base)
+    return api_key, base, selected_model
 
 
 def _generate_single_llm(provider: str, model: str, prompt: str, system_prompt: str = "") -> str:

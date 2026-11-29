@@ -29,6 +29,10 @@ python src/main.py --mode rpc --no-session --no-mcp
 
 本地配置在 `~/.config/corps`，也可设置 `CORPS_CONFIG_DIR`。`settings.json` 接受 `defaultProvider`、`defaultModel`、`showThinking` 和 `theme`。`models.json` 的 `providers` 中可以注册兼容端点，每个条目包含 `baseUrl`、`apiKeyEnv` 和 `models`。工作区可提供 `AGENTS.md`、提示模板、Skills 和 Python 扩展。用 `--trust-project` 启用工作区配置与扩展，用 `--no-extensions` 禁用扩展。`python src/main.py package add <本地目录>` 将已安装的资源包加入用户配置。
 
+对支持公开 OAuth 客户端的自定义兼容端点，可以在对应 provider 下配置 `oauth`。填写自己注册的 `authorizationUrl`、`tokenUrl`、`clientId`、`scope` 和 `redirectUri`，例如 `http://127.0.0.1:49152/callback`。执行 `python src/main.py auth login <provider>`，远程环境可以加 `--paste`。Windows 以当前用户 DPAPI 保存凭据，其他平台需要受支持的系统密钥环。`auth status` 和 `auth logout` 查询或删除本地登录状态。真实供应商登录和专有订阅协议由各适配器单独验收。
+
+`python src/main.py import-pi <文件.jsonl> --name <新会话>` 可读取 Pi v1 至 v3 会话的文本和分支。旧工具结果按观察资料保留，旧系统指令仅作为历史记录。图片原件留在原 Pi 会话中。
+
 `corps` 采用自适应的循环推理机制来执行用户任务：
 
 1.  **计划阶段 (Planning)**:

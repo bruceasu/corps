@@ -130,6 +130,11 @@ def main():
     packages = subparsers.add_parser("package", help="Manage locally installed resource packages")
     packages.add_argument("action", choices=("list", "add", "remove"))
     packages.add_argument("path", nargs="?")
+    subparsers.add_parser("auth", help="Manage OAuth for a configured public client")
+    pi_import = subparsers.add_parser("import-pi", help="Import a local Pi JSONL session")
+    pi_import.add_argument("file")
+    pi_import.add_argument("--name", default=argparse.SUPPRESS)
+    pi_import.add_argument("--session-dir", default=argparse.SUPPRESS)
 
     # Knowledge mode
     subparsers.add_parser("knowledge", help="Manage knowledge base")
@@ -165,6 +170,17 @@ def main():
             resources.set_package(args.path, remove=args.action == "remove")
         else:
             parser.error("Provide a local package directory")
+        return
+    if args.mode == "auth":
+        from auth_cli import main as auth_main
+        return auth_main(unknown)
+    if args.mode == "import-pi":
+        from _runtime.pi_session import import_pi_session
+        from session import SessionManager
+        source = Path(args.file).expanduser()
+        manager = SessionManager(Path(args.session_dir).expanduser() if args.session_dir else None)
+        restored = import_pi_session(source, args.name or "pi-" + source.stem)
+        print(manager.save_session(restored, overwrite=False))
         return
 
     if not args.no_mcp:

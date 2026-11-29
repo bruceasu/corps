@@ -101,7 +101,7 @@ class ChatSession:
     def to_transcript(self) -> str:
         transcript = []
         for msg in self.messages:
-            if msg.role not in {"compaction", "branch-summary"}:
+            if msg.role not in {"compaction", "branch-summary", "note"}:
                 transcript.append(f"{msg.role.upper()}: {msg.content}")
         return "\n\n".join(transcript)
 

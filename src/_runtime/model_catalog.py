@@ -19,7 +19,10 @@ def configured_providers():
     if not path.is_file():
         return {}
     with path.open(encoding="utf-8-sig") as stream:
-        providers = json.load(stream).get("providers", {})
+        data = json.load(stream)
+    if not isinstance(data, dict):
+        raise ValueError("models.json must contain an object")
+    providers = data.get("providers", {})
     if not isinstance(providers, dict):
         raise ValueError("models.json providers must be an object")
     return providers
@@ -35,19 +38,26 @@ def endpoint(provider):
     url = urlsplit(base)
     loopback = url.hostname in {"localhost", "127.0.0.1", "::1"}
     key_name = record.get("apiKeyEnv", "")
+    oauth = isinstance(record.get("oauth"), dict)
     if (url.scheme not in ({"http", "https"} if loopback else {"https"}) or not url.hostname or url.username
-            or url.password or url.query or url.fragment or not re.fullmatch(r"[A-Z][A-Z0-9_]+", key_name)):
-        raise ValueError("A custom provider needs a safe base URL and an API key environment name")
+            or url.password or url.query or url.fragment):
+        raise ValueError("A custom provider needs a safe base URL")
+    if not isinstance(key_name, str) or key_name and not re.fullmatch(r"[A-Z][A-Z0-9_]+", key_name) or not (key_name or oauth):
+        raise ValueError("Provide an API key environment name or a registered OAuth public client")
+    if oauth and url.scheme != "https":
+        raise ValueError("An OAuth model endpoint must use HTTPS")
     models = [item if isinstance(item, str) else item["id"] for item in record.get("models", [])]
-    return base, key_name, models
+    return base, key_name, models, oauth
 
 
 def key_variable(provider):
     if provider in API_KEYS:
         return API_KEYS[provider]
     custom = endpoint(provider)
-    if custom:
+    if custom and custom[1]:
         return custom[1]
+    if custom and custom[3]:
+        raise ValueError("Use the corps auth command to manage this provider's OAuth sign-in")
     raise ValueError("Choose a configured provider")
 
 
