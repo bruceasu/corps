@@ -248,7 +248,8 @@ class ChatCli(ChatCliCommandsMixin):
                             self.provider, 
                             self.model, 
                             observer=self,
-                            confirm_func=self.confirm_action
+                            confirm_func=self.confirm_action,
+                            checkpoint=lambda: self.session_manager.save_session(self.session),
                         )
                     finally:
                         self._current_status.stop()
@@ -260,7 +261,8 @@ class ChatCli(ChatCliCommandsMixin):
                         self.provider, 
                         self.model, 
                         observer=self,
-                        confirm_func=self.confirm_action
+                        confirm_func=self.confirm_action,
+                        checkpoint=lambda: self.session_manager.save_session(self.session),
                     )
                 
                 self.session.add_message("assistant", answer)

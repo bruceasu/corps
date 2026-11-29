@@ -40,9 +40,27 @@ class LlmInvocationError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class LlmToolCall:
+    id: str
+    name: str
+    arguments: str
+
+
+@dataclass(frozen=True)
 class LlmMessage:
     role: str
     content: str
+    tool_calls: tuple[LlmToolCall, ...] = ()
+    tool_call_id: Optional[str] = None
+
+    def wire(self) -> Dict[str, Any]:
+        message = {"role": self.role, "content": self.content}
+        if self.tool_calls:
+            message["tool_calls"] = [{"id": call.id, "type": "function",
+                "function": {"name": call.name, "arguments": call.arguments}} for call in self.tool_calls]
+        if self.tool_call_id:
+            message["tool_call_id"] = self.tool_call_id
+        return message
 
 
 @dataclass(frozen=True)
@@ -81,6 +99,7 @@ class LlmRequest:
     profile: GenerationProfile = field(default_factory=GenerationProfile)
     fallback: FallbackPolicy = field(default_factory=FallbackPolicy)
     output_contract: Optional[StructuredOutputContract] = None
+    native_tools: Optional[tuple[Dict[str, Any], ...]] = None
 
     @classmethod
     def from_prompt(
@@ -118,6 +137,7 @@ class LlmResult:
     usage: Dict[str, int] = field(default_factory=dict)
     request_id: str = ""
     retry_trace: List[Dict[str, str]] = field(default_factory=list)
+    tool_calls: tuple[LlmToolCall, ...] = ()
 
 
 @dataclass
@@ -130,6 +150,7 @@ class ProviderResponse:
     finish_reason: str = "unknown"
     usage: Dict[str, int] = field(default_factory=dict)
     request_id: str = ""
+    tool_calls: tuple[LlmToolCall, ...] = ()
 
 
 _REQUESTS_SESSION = requests.Session()
@@ -426,6 +447,9 @@ def _generate_single_response(
     prompt: str,
     system_prompt: str = "",
     output_contract: Optional[StructuredOutputContract] = None,
+    *,
+    native_messages: Optional[List[LlmMessage]] = None,
+    native_tools: tuple[Dict[str, Any], ...] = (),
 ) -> ProviderResponse:
     """Adapter path that retains provider metadata for normalized callers."""
     provider_name = (provider or "openai").strip().lower()
@@ -471,15 +495,20 @@ def _generate_single_response(
     if client is None:
         client = OpenAI(api_key=api_key, base_url=base_url, timeout=_timeout_seconds())
         _OPENAI_CLIENTS[client_key] = client
-    messages = []
-    if system_prompt.strip():
-        messages.append({"role": "system", "content": system_prompt})
-    messages.append({"role": "user", "content": prompt})
+    if native_messages is not None:
+        messages = [message.wire() for message in native_messages]
+    else:
+        messages = []
+        if system_prompt.strip():
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt})
     create_args: Dict[str, Any] = {
         "model": selected_model,
         "messages": messages,
         "temperature": 0,
     }
+    if native_tools:
+        create_args["tools"] = list(native_tools)
     # OpenAI supports native JSON Schema constrained output. Other compatible
     # endpoints are deliberately left on the validated fallback unless their
     # capability is explicitly modelled by a future adapter.
@@ -494,6 +523,9 @@ def _generate_single_response(
         }
     response = client.chat.completions.create(**create_args)
     choice = response.choices[0] if response.choices else None
+    calls = () if choice is None or native_messages is None else tuple(
+        LlmToolCall(call.id, call.function.name, call.function.arguments)
+        for call in (choice.message.tool_calls or ()))
     return ProviderResponse(
         text=str(choice.message.content or "") if choice else "",
         provider=provider_name,
@@ -501,6 +533,7 @@ def _generate_single_response(
         finish_reason=str(choice.finish_reason or "unknown") if choice else "unknown",
         usage=_usage_dict(getattr(response, "usage", None)),
         request_id=str(getattr(response, "_request_id", "") or ""),
+        tool_calls=calls,
     )
 
 _last_used_info = {"provider": "unknown", "model": "unknown"}
@@ -523,6 +556,10 @@ def invoke_llm(request: LlmRequest) -> LlmResult:
     in through its fallback policy before retrying or rotating candidates.
     """
     started = time.monotonic()
+    if request.native_tools is not None and not supports_native_tools(request.provider, request.model):
+        raise LlmInvocationError("This provider has no native tool adapter", LlmErrorKind.INVALID_REQUEST)
+    if request.native_tools is not None and request.fallback.allow_rotation:
+        raise LlmInvocationError("Tool conversations keep their selected provider", LlmErrorKind.INVALID_REQUEST)
     requested_rotation = request.provider == "rotation" or request.model == "rotation"
     if requested_rotation and not request.fallback.allow_rotation:
         raise LlmInvocationError(
@@ -545,12 +582,14 @@ def invoke_llm(request: LlmRequest) -> LlmResult:
     for candidate in candidates:
         for attempt in range(request.fallback.max_retries + 1):
             try:
+                native = {} if request.native_tools is None else {
+                    "native_messages": request.messages, "native_tools": request.native_tools}
                 provider_response = _generate_single_response(
                     candidate["provider"],
                     candidate["model"],
                     request.user_prompt,
                     request.system_prompt,
-                    request.output_contract,
+                    request.output_contract, **native,
                 )
                 return LlmResult(
                     text=provider_response.text,
@@ -561,6 +600,7 @@ def invoke_llm(request: LlmRequest) -> LlmResult:
                     usage=provider_response.usage,
                     request_id=provider_response.request_id,
                     retry_trace=retry_trace,
+                    tool_calls=provider_response.tool_calls,
                 )
             except KeyboardInterrupt:
                 raise
@@ -589,6 +629,10 @@ def invoke_llm(request: LlmRequest) -> LlmResult:
         last_error.args = (f"{last_error} (trace: {retry_trace})",)
         raise last_error
     raise LlmInvocationError("LLM invocation failed without a provider error")
+
+
+def supports_native_tools(provider: str, model: str) -> bool:
+    return model != "rotation" and (provider or "openai").strip().lower() in {"openai", "deepseek", "groq", "ollama"}
 
 
 def validate_structured_output(text: str, contract: StructuredOutputContract) -> Dict[str, Any]:

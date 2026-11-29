@@ -1,5 +1,6 @@
 import os
 import json
+import tempfile
 from pathlib import Path
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -10,20 +11,29 @@ class ChatMessage:
     role: str
     content: str
     timestamp: str = field(default_factory=lambda: datetime.now().isoformat())
+    tool_calls: List[Dict[str, str]] = field(default_factory=list)
+    tool_call_id: Optional[str] = None
 
     def to_dict(self):
-        return {
+        data = {
             "role": self.role,
             "content": self.content,
             "timestamp": self.timestamp
         }
+        if self.tool_calls:
+            data["tool_calls"] = self.tool_calls
+        if self.tool_call_id:
+            data["tool_call_id"] = self.tool_call_id
+        return data
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]):
         return cls(
             role=data["role"],
             content=data["content"],
-            timestamp=data.get("timestamp", datetime.now().isoformat())
+            timestamp=data.get("timestamp", datetime.now().isoformat()),
+            tool_calls=data.get("tool_calls", []),
+            tool_call_id=data.get("tool_call_id"),
         )
 
 class ChatSession:
@@ -31,8 +41,8 @@ class ChatSession:
         self.name = name
         self.messages: List[ChatMessage] = []
 
-    def add_message(self, role: str, content: str):
-        self.messages.append(ChatMessage(role, content))
+    def add_message(self, role: str, content: str, *, tool_calls=None, tool_call_id=None):
+        self.messages.append(ChatMessage(role, content, tool_calls=tool_calls or [], tool_call_id=tool_call_id))
 
     def to_transcript(self) -> str:
         transcript = []
@@ -79,8 +89,13 @@ class SessionManager:
 
     def save_session(self, session: ChatSession) -> Path:
         path = self.get_session_path(session.name)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(session.to_dict(), f, ensure_ascii=False, indent=2)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as f:
+            temporary = Path(f.name)
+        try:
+            temporary.write_text(json.dumps(session.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
         return path
 
     def load_session(self, name: str) -> ChatSession:
