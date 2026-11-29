@@ -1,0 +1,101 @@
+"""Python entry point for a local Corps session and its events."""
+
+from pathlib import Path
+from threading import Lock
+from uuid import uuid4
+
+from _runtime.context import compact
+from _runtime.turn_control import TurnControl
+from knowledge import ProblemKnowledgeStore
+from orchestrator import DPEFOrchestrator
+from session import ChatSession, SessionManager
+
+
+class Agent:
+    def __init__(self, provider, model, *, session=None, session_manager=None, persist=True,
+                 knowledge_dir=None, confirm=None, emit=None, resources=None):
+        self.provider = provider
+        self.model = model
+        self.session = session or ChatSession("session-" + uuid4().hex[:12])
+        self.session_manager = session_manager or SessionManager()
+        self.persist = persist
+        self.confirm = confirm
+        self._emit = emit or (lambda event: None)
+        self.orchestrator = DPEFOrchestrator(ProblemKnowledgeStore(
+            knowledge_dir or Path.home() / ".config" / "corps" / "knowledge"))
+        self.orchestrator.resources = resources
+        self.control = None
+        self.steering_mode = "one-at-a-time"
+        self.followup_mode = "one-at-a-time"
+        self.auto_compact = None
+        self.reasoning = None
+        self._turn_lock = Lock()
+
+    def save(self):
+        if self.persist:
+            self.session_manager.save_session(self.session)
+
+    def emit(self, event):
+        self._emit(event)
+        if self.orchestrator.resources is not None:
+            self.orchestrator.resources.notify(event["type"], event=event.copy())
+
+    def on_action_started(self, action):
+        self.emit({"type": "tool_execution_start", "toolName": action["name"]})
+
+    def on_action_finished(self, action, result):
+        self.emit({"type": "tool_execution_end", "toolName": action["name"], "isError": not result["ok"]})
+
+    def prompt(self, text, *, control=None):
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("Provide a non-empty prompt")
+        if not self._turn_lock.acquire(blocking=False):
+            raise RuntimeError("A session turn is already active")
+        self.control = control or self.new_control()
+        try:
+            answer = ""
+            while text and not self.control.stop.is_set():
+                self.emit({"type": "agent_start"})
+                row = self.session.add_message("user", text)
+                self.save()
+                self.emit({"type": "turn_start"})
+                self.emit({"type": "message_end", "message": row.to_dict()})
+                answer = self.orchestrator.run_task(self.session, self.provider, self.model,
+                    observer=self, confirm_func=self.confirm, checkpoint=self.save, control=self.control,
+                    on_delta=self._on_delta)
+                row = self.session.add_message("assistant", answer)
+                self.save()
+                self.emit({"type": "message_end", "message": row.to_dict()})
+                self.emit({"type": "turn_end", "message": row.to_dict()})
+                self.emit({"type": "agent_end", "messages": [row.to_dict()], "willRetry": False})
+                text = self.control.take_next()
+            return answer
+        except Exception:
+            self.emit({"type": "agent_error", "error": "Agent run failed"})
+            raise
+        finally:
+            current = self.control
+            self.control = None
+            self._turn_lock.release()
+            self.emit({"type": "agent_settled", "drafts": current.recover(close=True)})
+
+    def _on_delta(self, kind, text):
+        if kind == "notice":
+            self.emit({"type": "notice", "message": text})
+        else:
+            self.emit({"type": "message_update", "assistantMessageEvent": {
+                "type": kind + "_delta", "contentIndex": 0, "delta": text}})
+
+    def new_control(self):
+        return TurnControl(steering_mode=self.steering_mode, followup_mode=self.followup_mode,
+                           auto_compact=self.auto_compact, reasoning=self.reasoning)
+
+    def compact(self, instructions=""):
+        if not self._turn_lock.acquire(blocking=False):
+            raise RuntimeError("A session turn is already active")
+        try:
+            summary = compact(self.session, self.provider, self.model, instructions)
+            self.save()
+            return summary
+        finally:
+            self._turn_lock.release()

@@ -11,11 +11,23 @@
 
 ## 工作流 (Workflow)
 
-在交互式 CLI 中，使用 OpenAI、DeepSeek、Groq 或 Ollama 的原生工具模型时，
-普通问题可直接回答；需要工具时，模型通过结构化调用选择现有工具，
-并收到匹配调用 ID 的结果。每次工具执行仍经过现有授权。同一用户回合内，参数相同的工具操作只尝试一次。
-会话在调用前和结果返回后各保存一次，旧会话可继续打开，未完成的调用以待核对记录显示。
-Gemini、Anthropic 和轮换模式沿用以下 Checklist 流程。
+交互式 CLI 使用可流式接收原生工具的模型时，普通问题直接回答；需要工具时，模型收到匹配调用 ID 的结果。工具执行仍经过既有授权。同一用户回合内、参数相同的操作只尝试一次。OpenAI、DeepSeek、Groq、Ollama、Anthropic、Gemini 以及用户配置的兼容端点可以使用此入口。轮换模式使用下面的 Checklist 流程。
+
+- `Enter` 提交输入。工作期间可用 `Enter` 插话，`Alt+Enter` 或 `Ctrl+Q` 排队，`Alt+↑` 取回队列，`Esc` 停止后续调度。正在执行的工具会先结束。`Alt+J` 换行。
+- `/tree` 显示会话各分支，`/tree <序号>` 切换，`/fork <名称> <序号>` 从历史创建独立会话，`/clone <名称>` 复制活动分支。`/compact` 手动压缩，`CORPS_CONTEXT_WINDOW`、`CORPS_CONTEXT_RESERVE` 和 `CORPS_CONTEXT_KEEP` 设置估算窗口和保留量。原始记录可通过 `/tree` 查看。旧会话会在下次保存时写入新格式。
+- `/export <文件.html|文件.jsonl>` 导出活动分支，`/copy` 复制最后一条回答，`/tools` 切换结果预览长度。`@文件` 可加入文本或图片，含空格的路径用 `@"文件名"`。发送图片需要选用支持图片的模型。
+- `!命令` 将有界命令输出加入下一轮上下文，`!!命令` 仅在本地执行。`/login` 和 `/logout` 在当前进程设置或移除 API Key。
+
+```powershell
+python src/main.py chat --continue
+python src/main.py chat --print "Summarize the current project"
+python src/main.py chat --mode json "Summarize the current project"
+python src/main.py --mode rpc --no-session --no-mcp
+```
+
+可通过 `from agent import Agent` 使用同一 Python 会话循环。`Agent.prompt(text)` 返回回复，`emit` 接收事件字典，`confirm` 由嵌入方提供明确的额外工具授权。JSON/RPC 使用 UTF-8 JSONL。RPC 已支持提示、插话、后续队列、停止、会话查询与分支、压缩以及选择模型。
+
+本地配置在 `~/.config/corps`，也可设置 `CORPS_CONFIG_DIR`。`settings.json` 接受 `defaultProvider`、`defaultModel`、`showThinking` 和 `theme`。`models.json` 的 `providers` 中可以注册兼容端点，每个条目包含 `baseUrl`、`apiKeyEnv` 和 `models`。工作区可提供 `AGENTS.md`、提示模板、Skills 和 Python 扩展。用 `--trust-project` 启用工作区配置与扩展，用 `--no-extensions` 禁用扩展。`python src/main.py package add <本地目录>` 将已安装的资源包加入用户配置。
 
 `corps` 采用自适应的循环推理机制来执行用户任务：
 

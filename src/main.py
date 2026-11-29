@@ -2,6 +2,7 @@ import argparse
 import sys
 from pathlib import Path
 import os
+from contextlib import redirect_stdout
 
 # Add src to sys.path
 SRC_DIR = Path(__file__).resolve().parent
@@ -12,26 +13,123 @@ try:
     from env_loader import find_project_root, load_project_envs
     proj_root = find_project_root(SRC_DIR)
     load_project_envs(proj_root)
-    
-    # Initialize MCP
-    from _runtime.mcp_runtime import mcp_manager
-    mcp_manager.initialize_from_env()
-    mcp_manager.connect_all()
 except Exception:
     pass
+
+
+def add_agent_options(parser, *, suppress_defaults=False):
+    defaults = argparse.SUPPRESS if suppress_defaults else None
+    parser.add_argument("--provider", default=defaults)
+    parser.add_argument("--model", default=defaults)
+    parser.add_argument("--knowledge-dir", default=defaults)
+    parser.add_argument("--system", default=defaults)
+    parser.add_argument("--session-dir", default=defaults)
+    parser.add_argument("--session", default=defaults, help="Resume a saved Corps session by name")
+    parser.add_argument("--resume", nargs="?", const="", default=defaults, help="Choose or resume a saved session")
+    parser.add_argument("--name", default=defaults, help="Name for a new session")
+    parser.add_argument("--continue", dest="continue_session", action="store_true", default=defaults)
+    parser.add_argument("--fork", dest="fork_session", default=defaults, help="Clone a saved session by name")
+    parser.add_argument("--no-session", action="store_true", default=defaults)
+    parser.add_argument("--mode", dest="output_mode", choices=("text", "json", "rpc"), default=defaults)
+    parser.add_argument("-p", "--print", dest="print_mode", action="store_true", default=defaults)
+    parser.add_argument("--trust-project", action="store_true", default=defaults)
+    parser.add_argument("--extension", action="append", default=defaults)
+    parser.add_argument("--no-extensions", action="store_true", default=defaults)
+    parser.add_argument("--no-mcp", action="store_true", default=defaults)
+
+
+def start_agent(args, parser):
+    from agent import Agent
+    from agent_rpc import json_writer, serve
+    from session import ChatSession, SessionManager
+    from resources import Resources
+
+    with redirect_stdout(sys.stderr):
+        resources = Resources(trust_project=bool(args.trust_project), extensions=args.extension or (),
+                              load_extensions=not args.no_extensions)
+    provider = args.provider or os.getenv("CORPS_PROVIDER") or resources.settings.get("defaultProvider", "openai")
+    model = args.model or os.getenv("CORPS_MODEL") or resources.settings.get("defaultModel", "gpt-4o-mini")
+    knowledge_dir = Path(args.knowledge_dir).expanduser() if args.knowledge_dir else None
+    manager = SessionManager(Path(args.session_dir).expanduser() if args.session_dir else None)
+    session = None
+    loaded = False
+    if args.session:
+        session = manager.load_session(Path(args.session).stem if args.session.endswith(".json") else args.session)
+        loaded = True
+    elif args.resume is not None:
+        if args.resume:
+            session = manager.load_session(args.resume)
+            loaded = True
+        else:
+            for path in manager.list_sessions():
+                print(path.stem, file=sys.stderr)
+    elif args.continue_session:
+        matches = manager.list_sessions(Path.cwd())
+        if not matches:
+            parser.error("No saved session for this working directory")
+        session = manager.load_session(matches[0].stem)
+        loaded = True
+    elif args.fork_session:
+        from uuid import uuid4
+        session = manager.load_session(args.fork_session).clone("session-" + uuid4().hex[:12])
+        loaded = True
+    elif args.name:
+        manager.get_session_path(args.name)
+        session = ChatSession(args.name)
+
+    mode = args.output_mode or ("text" if args.print_mode else None)
+    if mode is None:
+        from chat import ChatCli
+        cli = ChatCli(provider, model, knowledge_dir or Path.home() / ".config" / "corps" / "knowledge", args.system, session_manager=manager)
+        cli.persist = not args.no_session
+        if args.no_session:
+            cli.history = None
+        cli.use_resources(resources)
+        if session is not None:
+            cli.session = session
+            if args.system and not loaded:
+                session.add_message("system", args.system)
+        cli.run()
+        return
+
+    out = sys.stdout
+    write_event = json_writer(out)
+    if mode != "rpc" and not args.prompt:
+        parser.error("Give a prompt after chat or pipe one to stdin")
+    with redirect_stdout(sys.stderr):
+        agent = Agent(provider, model, session=session, session_manager=manager, persist=not args.no_session,
+                      knowledge_dir=knowledge_dir, emit=write_event if mode in {"json", "rpc"} else None, resources=resources)
+        if args.system and not loaded:
+            agent.session.add_message("system", args.system)
+        if mode == "rpc":
+            serve(agent, sys.stdin.buffer, write_event)
+        else:
+            if mode == "json":
+                write_event({"type": "session", "id": agent.session.name, "cwd": agent.session.cwd, "format": "corps"})
+            try:
+                answer = agent.prompt(args.prompt)
+            except Exception:
+                print("Agent run failed", file=sys.stderr)
+                return 1
+            if mode == "text":
+                print(answer, file=out)
+
 
 def main():
     parser = argparse.ArgumentParser(description="corps: Pure Python AI Toolkit")
     parser.add_argument("--version", action="version", version="corps 2.0 (Pure Python)")
+    add_agent_options(parser)
     
     subparsers = parser.add_subparsers(dest="mode", help="Commands")
 
     # Chat mode
     chat_parser = subparsers.add_parser("chat", help="Start interactive chat session")
-    chat_parser.add_argument("--provider", default=os.getenv("CORPS_PROVIDER", "openai"))
-    chat_parser.add_argument("--model", default=os.getenv("CORPS_MODEL", "gpt-4o-mini"))
-    chat_parser.add_argument("--knowledge-dir", help="Path to knowledge directory")
-    chat_parser.add_argument("--system")
+    add_agent_options(chat_parser, suppress_defaults=True)
+    chat_parser.add_argument("prompt", nargs="*", help="Prompt text for --print or --mode json")
+
+    packages = subparsers.add_parser("package", help="Manage locally installed resource packages")
+    packages.add_argument("action", choices=("list", "add", "remove"))
+    packages.add_argument("path", nargs="?")
 
     # Knowledge mode
     subparsers.add_parser("knowledge", help="Manage knowledge base")
@@ -53,15 +151,36 @@ def main():
     # Parse args
     args, unknown = parser.parse_known_args()
 
-    if not args.mode:
+    if not args.mode and not args.output_mode and not args.print_mode:
         parser.print_help()
         return
 
-    if args.mode == "chat":
-        from chat import ChatCli
-        knowledge_dir = Path(args.knowledge_dir) if args.knowledge_dir else Path.home() / ".config" / "corps" / "knowledge"
-        cli = ChatCli(args.provider, args.model, knowledge_dir, args.system)
-        cli.run()
+    if args.mode == "package":
+        from resources import Resources
+        resources = Resources(load_extensions=False)
+        if args.action == "list":
+            for path in resources.packages():
+                print(path)
+        elif args.path:
+            resources.set_package(args.path, remove=args.action == "remove")
+        else:
+            parser.error("Provide a local package directory")
+        return
+
+    if not args.no_mcp:
+        with redirect_stdout(sys.stderr):
+            try:
+                from _runtime.mcp_runtime import mcp_manager
+                mcp_manager.initialize_from_env()
+                mcp_manager.connect_all()
+            except Exception:
+                pass
+
+    if args.mode in {None, "chat"}:
+        args.prompt = " ".join(getattr(args, "prompt", [])).strip()
+        if not args.prompt and (args.print_mode or args.output_mode in {"text", "json"}) and not sys.stdin.isatty():
+            args.prompt = sys.stdin.read().strip()
+        return start_agent(args, parser)
     elif args.mode == "exec":
         from exec_lib import ExecManager
         prompt = " ".join(args.prompt).strip()
@@ -93,4 +212,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

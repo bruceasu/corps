@@ -1,9 +1,13 @@
 import os
 import subprocess
 import json
+import getpass
+import shutil
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import List, Dict, Any
+from uuid import uuid4
 
 try:
     from rich.table import Table
@@ -13,8 +17,11 @@ except ImportError:
     _RICH_AVAILABLE = False
 
 import chat_helper_lib
-from _runtime.llm_runtime import get_last_used_model_info, get_rotator, skip_current_model
+from _runtime.context import compact, summarize
+from _runtime.llm_runtime import get_last_used_model_info, get_rotator, skip_current_model, supports_native_tools
 from _runtime.github_mcp import GithubMCPClient
+from _runtime.model_catalog import key_variable, list_models
+from session import ChatSession
 
 class ChatCliCommandsMixin:
     """
@@ -182,7 +189,7 @@ class ChatCliCommandsMixin:
         if new_model:
             rotator = get_rotator()
             found_provider = None
-            for item in rotator.rotation_list:
+            for item in list_models(rotator):
                 if item["model"] == new_model:
                     found_provider = item["provider"]
                     break
@@ -210,7 +217,7 @@ class ChatCliCommandsMixin:
             key = key.strip()
             val = val.strip()
             os.environ[key] = val
-            print(f"Environment variable set: {key}={val}")
+            print(f"Environment variable set: {key}")
         else:
             print("Usage: /set KEY=VALUE")
         return False
@@ -244,19 +251,186 @@ class ChatCliCommandsMixin:
 
     def _cmd_rename(self, args: str) -> bool:
         new_name = args.strip()
-        if new_name:
-            old_path = self.session_manager.get_session_path(self.session.name)
-            self.session.rename(new_name)
-            self._save_session(quiet=False)
-            if old_path.is_file() and old_path.stem != new_name:
-                old_path.unlink()
-                print(f"Old session file '{old_path.name}' removed.")
-        else:
+        old_name = self.session.name
+        if not new_name:
             print(f"Current session name: {self.session.name}. Usage: /rename <new_name>")
+        elif new_name != old_name:
+            old_path = self.session_manager.get_session_path(old_name)
+            old_digest = self.session._saved_digest
+            self.session.rename(new_name)
+            if self.persist:
+                try:
+                    self.session_manager.save_session(self.session, overwrite=False)
+                except Exception:
+                    self.session.rename(old_name)
+                    raise
+                self.session_manager.remove_if_unchanged(old_path, old_digest)
         return False
 
+    _cmd_name = _cmd_rename
+
+    def _cmd_new(self, args):
+        name = args.strip() or f"session-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
+        session = ChatSession(name)
+        self.session_manager.get_session_path(name)
+        if self.system:
+            session.add_message("system", self.system)
+        if self.persist:
+            self.session_manager.save_session(session, overwrite=False)
+        self.session = session
+
+    def _cmd_session(self, args):
+        print(f"{self.session.name} · {len(self.session.messages)} active messages · {len(self.session.entries)} entries")
+        print(self.session_manager.get_session_path(self.session.name) if self.persist else "Ephemeral session")
+
+    def _cmd_tree(self, args):
+        rows = list(self.session.entries.values())
+        if not args.strip():
+            positions = {row.id: index for index, row in enumerate(rows, 1)}
+            for index, row in enumerate(rows, 1):
+                preview = "".join(char for char in row.content.splitlines()[0] if char.isprintable())[:90] if row.content else ""
+                active = "*" if row.id == self.session.head else " "
+                print(f"{active} {index} ({positions.get(row.parent, 0)}) {row.role}: {preview}")
+            return
+        fields = args.split()
+        target = self._tree_entry(fields[0])
+        summary = None
+        if fields[1:] == ["--summarize"]:
+            if not supports_native_tools(self.provider, self.model):
+                raise ValueError("Branch summarization needs a native model")
+            target_branch = set()
+            cursor = target
+            while cursor:
+                target_branch.add(cursor.id)
+                cursor = self.session.entries.get(cursor.parent)
+            previous = [row for row in self.session.messages if row.id not in target_branch]
+            if previous:
+                summary = summarize(previous, self.provider, self.model)
+        elif fields[1:]:
+            raise ValueError("Usage: /tree <number> [--summarize]")
+        self.session.switch(target.parent if target.role == "user" else target.id)
+        if summary:
+            self.session.add_message("branch-summary", summary)
+        self._next_draft = target.content if target.role == "user" else ""
+        self._checkpoint()
+
+    def _tree_entry(self, position):
+        entries = list(self.session.entries.values())
+        try:
+            index = int(position) - 1
+            if 0 <= index < len(entries):
+                return entries[index]
+        except ValueError:
+            pass
+        raise ValueError("Choose an entry number shown by /tree")
+
+    def _cmd_fork(self, args):
+        name, *position = args.split()
+        original = self.session
+        old_head = original.head
+        draft = ""
+        if len(position) > 1:
+            raise ValueError("Usage: /fork <name> [number]")
+        try:
+            if position:
+                target = self._tree_entry(position[0])
+                original.switch(target.parent if target.role == "user" else target.id)
+                draft = target.content if target.role == "user" else ""
+            fork = original.clone(name)
+        finally:
+            original.switch(old_head)
+        self.session_manager.get_session_path(name)
+        if self.persist:
+            self.session_manager.save_session(fork, overwrite=False)
+        self.session = fork
+        self._next_draft = draft
+
+    _cmd_clone = _cmd_fork
+
+    def _cmd_compact(self, args):
+        if not supports_native_tools(self.provider, self.model):
+            raise ValueError("Compaction needs a native model")
+        if compact(self.session, self.provider, self.model, args.strip()):
+            self._checkpoint()
+            print("Conversation context compacted. Original history is available in /tree.")
+        else:
+            print("There is no earlier complete round to compact.")
+
+    def _cmd_export(self, args):
+        if not args.strip():
+            raise ValueError("Usage: /export <file.html|file.jsonl>")
+        path = Path(args.strip()).expanduser()
+        self.session.export(path)
+        print(path)
+
+    def _cmd_thinking(self, args):
+        value = args.strip().lower()
+        if value not in {"", "on", "off"}:
+            raise ValueError("Usage: /thinking [on|off]")
+        self.show_thinking = value == "on" if value else not self.show_thinking
+        print("Thinking output enabled." if self.show_thinking else "Thinking output hidden.")
+
+    def _cmd_reload(self, args):
+        if self.resources is not None:
+            self.resources.reload()
+            self.use_resources(self.resources)
+            print("Local resources reloaded.")
+
+    def _cmd_settings(self, args):
+        print(f"Provider: {self.provider}\nModel: {self.model}\nShow thinking: {self.show_thinking}")
+        print(f"Project resources trusted: {bool(self.resources and self.resources.trust_project)}")
+
+    def _cmd_theme(self, args):
+        if self.resources is None:
+            raise ValueError("No local themes are available")
+        self.theme = self.resources.theme(args.strip())
+        print("Theme updated for this session.")
+
+    def _cmd_tools(self, args):
+        self.tool_output_expanded = not self.tool_output_expanded
+        print("Tool output expanded." if self.tool_output_expanded else "Tool output collapsed.")
+
+    def _cmd_models(self, args):
+        query = args.strip().casefold()
+        for item in list_models(get_rotator()):
+            row = item["provider"] + ": " + item["model"]
+            if query in row.casefold():
+                print(row)
+
+    def _cmd_login(self, args):
+        name = key_variable(args.strip().lower() or self.provider)
+        if not sys.stdin.isatty():
+            raise ValueError("API key entry needs an interactive terminal")
+        value = getpass.getpass("API key for this process: ").strip()
+        if value:
+            os.environ[name] = value
+            print("API key set for this process.")
+
+    def _cmd_logout(self, args):
+        name = key_variable(args.strip().lower() or self.provider)
+        os.environ.pop(name, None)
+        print("API key removed from this process.")
+
+    def _cmd_copy(self, args):
+        answer = next((row.content for row in reversed(self.session.messages) if row.role == "assistant" and not row.tool_calls), "")
+        if not answer:
+            raise ValueError("There is no assistant answer to copy")
+        candidates = ["clip.exe"] if os.name == "nt" else ["pbcopy"] if sys.platform == "darwin" else ["wl-copy", "xclip"]
+        for command in candidates:
+            path = shutil.which(command)
+            if path:
+                argv = [path, "-selection", "clipboard"] if command == "xclip" else [path]
+                encoding = "utf-16-le" if command == "clip.exe" else "utf-8"
+                subprocess.run(argv, input=answer.encode(encoding), check=True, timeout=5)
+                print("Copied the last answer.")
+                return
+        raise ValueError("A local clipboard command is unavailable")
+
     def _cmd_cls(self, args: str) -> bool:
-        self.session.messages = []
+        self.session.switch(None)
+        if self.system:
+            self.session.add_message("system", self.system)
+        self._checkpoint()
         if self.console:
             self.console.print("[yellow]Current session cleared.[/]")
         else:
@@ -325,9 +499,16 @@ class ChatCliCommandsMixin:
         return False
 
     def _cmd_store(self, args: str) -> bool:
+        if not self.persist:
+            raise ValueError("This run uses an ephemeral session")
         name = args.strip() or self.session.name
+        original = self.session.name
         self.session.name = name
-        path = self.session_manager.save_session(self.session)
+        try:
+            path = self.session_manager.save_session(self.session)
+        except Exception:
+            self.session.name = original
+            raise
         if self.console:
             self.console.print(f"[green]Session stored to {path}[/]")
         else:
@@ -374,7 +555,7 @@ class ChatCliCommandsMixin:
         return False
 
     def _cmd_continue(self, args: str) -> bool:
-        files = self.session_manager.list_sessions()
+        files = self.session_manager.list_sessions(Path.cwd())
         if files:
             self._cmd_load(files[0].stem)
         else:

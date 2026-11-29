@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional, List, Dict, Any
 from pathlib import Path
+from _runtime.model_catalog import endpoint
 
 try:
     from openai import OpenAI
@@ -23,6 +24,7 @@ class LlmErrorKind(str, Enum):
     INVALID_REQUEST = "invalid_request"
     MODEL_UNAVAILABLE = "model_unavailable"
     RATE_LIMIT = "rate_limit"
+    CONTEXT_OVERFLOW = "context_overflow"
     TRANSIENT = "transient"
     CANCELLED = "cancelled"
     SAFETY = "safety"
@@ -44,6 +46,7 @@ class LlmToolCall:
     id: str
     name: str
     arguments: str
+    provider_part: Optional[Dict[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -52,14 +55,22 @@ class LlmMessage:
     content: str
     tool_calls: tuple[LlmToolCall, ...] = ()
     tool_call_id: Optional[str] = None
+    images: tuple[Dict[str, str], ...] = ()
+    reasoning: Optional[str] = None
 
     def wire(self) -> Dict[str, Any]:
         message = {"role": self.role, "content": self.content}
+        if self.role == "user" and self.images:
+            message["content"] = [{"type": "text", "text": self.content}, *(
+                {"type": "image_url", "image_url": {"url": f"data:{item['mime']};base64,{item['data']}"}}
+                for item in self.images)]
         if self.tool_calls:
             message["tool_calls"] = [{"id": call.id, "type": "function",
                 "function": {"name": call.name, "arguments": call.arguments}} for call in self.tool_calls]
         if self.tool_call_id:
             message["tool_call_id"] = self.tool_call_id
+        if self.role == "assistant" and self.reasoning is not None:
+            message["reasoning_content"] = self.reasoning
         return message
 
 
@@ -71,6 +82,7 @@ class GenerationProfile:
     temperature: float = 0.0
     max_output_tokens: Optional[int] = None
     structured_output: bool = False
+    reasoning: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -138,6 +150,7 @@ class LlmResult:
     request_id: str = ""
     retry_trace: List[Dict[str, str]] = field(default_factory=list)
     tool_calls: tuple[LlmToolCall, ...] = ()
+    reasoning: Optional[str] = None
 
 
 @dataclass
@@ -151,6 +164,7 @@ class ProviderResponse:
     usage: Dict[str, int] = field(default_factory=dict)
     request_id: str = ""
     tool_calls: tuple[LlmToolCall, ...] = ()
+    reasoning: Optional[str] = None
 
 
 _REQUESTS_SESSION = requests.Session()
@@ -190,6 +204,10 @@ def classify_exception(exc: BaseException) -> LlmErrorKind:
         return LlmErrorKind.TRANSIENT
 
     status_code = getattr(exc, "status_code", None)
+    if getattr(exc, "code", None) == "context_length_exceeded" or (
+            status_code in {400, 413, 422} and any(reason in str(exc).lower() for reason in (
+                "maximum context length", "context window", "too many input tokens", "context_length_exceeded"))):
+        return LlmErrorKind.CONTEXT_OVERFLOW
     if status_code in {401}:
         return LlmErrorKind.AUTHENTICATION
     if status_code in {403}:
@@ -371,6 +389,30 @@ def call_gemini_response(api_key: str, model: str, prompt: str, system_prompt: s
 def call_gemini(api_key: str, model: str, prompt: str, system_prompt: str = "") -> str:
     return call_gemini_response(api_key, model, prompt, system_prompt).text
 
+
+def _compatible_connection(provider, model):
+    defaults = {
+        "openai": ("https://api.openai.com/v1", "gpt-4o"),
+        "groq": ("https://api.groq.com/openai/v1", "mixtral-8x7b-32768"),
+        "deepseek": ("https://api.deepseek.com/v1", "deepseek-chat"),
+        "ollama": ("http://localhost:11434/v1", "qwen2.5:7b"),
+    }
+    if provider in defaults:
+        base, fallback_model = defaults[provider]
+        base = os.getenv(provider.upper() + "_BASE_URL", base)
+        if provider == "ollama" and base.endswith(":11434"):
+            base += "/v1"
+        return os.getenv(provider.upper() + "_API_KEY", "ollama" if provider == "ollama" else ""), base, model or fallback_model
+    custom = endpoint(provider)
+    if custom is None:
+        raise ValueError(f"Unknown model provider: {provider}")
+    base, key_name, models = custom
+    selected_model = model or (models[0] if models else "")
+    if not selected_model or models and selected_model not in models:
+        raise ValueError("Select a model declared for the custom provider")
+    return os.getenv(key_name, ""), base, selected_model
+
+
 def _generate_single_llm(provider: str, model: str, prompt: str, system_prompt: str = "") -> str:
     provider_name = (provider or "openai").strip().lower()
     
@@ -391,31 +433,7 @@ def _generate_single_llm(provider: str, model: str, prompt: str, system_prompt: 
             model = "gemini-1.5-pro"
         return call_gemini(api_key, model, prompt, system_prompt)
 
-    # 2. Handle others using OpenAI client
-    if provider_name == "groq":
-        api_key = os.getenv("GROQ_API_KEY", "")
-        base_url = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
-        if not model:
-            model = "mixtral-8x7b-32768"
-    elif provider_name == "deepseek":
-        api_key = os.getenv("DEEPSEEK_API_KEY", "")
-        base_url = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
-        if not model:
-            model = "deepseek-chat"
-    elif provider_name == "ollama":
-        api_key = os.getenv("OLLAMA_API_KEY", "ollama")
-        base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-        # Ensure base_url has /v1 if it's the standard Ollama port
-        if base_url.endswith(":11434"):
-            base_url += "/v1"
-        if not model:
-            model = "qwen2.5:7b"
-    else:
-        # Default to OpenAI
-        api_key = os.getenv("OPENAI_API_KEY", "")
-        base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
-        if not model:
-            model = "gpt-4o"
+    api_key, base_url, model = _compatible_connection(provider_name, model)
 
     if not api_key.strip():
         raise ValueError(f"Missing API key for provider: {provider_name}")
@@ -450,6 +468,9 @@ def _generate_single_response(
     *,
     native_messages: Optional[List[LlmMessage]] = None,
     native_tools: tuple[Dict[str, Any], ...] = (),
+    on_delta=None,
+    cancelled=None,
+    generation=None,
 ) -> ProviderResponse:
     """Adapter path that retains provider metadata for normalized callers."""
     provider_name = (provider or "openai").strip().lower()
@@ -458,32 +479,34 @@ def _generate_single_response(
         if not api_key.strip():
             raise ValueError("Missing ANTHROPIC_API_KEY")
         selected_model = model or "claude-3-sonnet-20240229"
+        if native_messages is not None:
+            from _runtime.anthropic_native import anthropic_request, anthropic_response
+            streaming = on_delta is not None or cancelled is not None
+            body = anthropic_request(selected_model, native_messages, native_tools, streaming)
+            with _REQUESTS_SESSION.post("https://api.anthropic.com/v1/messages", json=body, stream=streaming,
+                    headers={"x-api-key": api_key, "anthropic-version": "2023-06-01"}, timeout=_timeout_seconds()) as response:
+                response.raise_for_status()
+                return anthropic_response(response, selected_model, streaming, on_delta, cancelled)
         return call_anthropic_response(api_key, selected_model, prompt, system_prompt)
     if provider_name == "gemini":
         api_key = os.getenv("GEMINI_API_KEY", "")
         if not api_key.strip():
             raise ValueError("Missing GEMINI_API_KEY")
         selected_model = model if model and model not in ["gemini", "gemini-pro"] else "gemini-1.5-pro"
+        if native_messages is not None:
+            from urllib.parse import quote
+            from _runtime.gemini_native import gemini_request, gemini_response
+            streaming = on_delta is not None or cancelled is not None
+            method = "streamGenerateContent?alt=sse" if streaming else "generateContent"
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{quote(selected_model, safe='')}:{method}"
+            body = gemini_request(native_messages, native_tools)
+            with _REQUESTS_SESSION.post(url, json=body, stream=streaming, headers={"x-goog-api-key": api_key},
+                                        timeout=_timeout_seconds()) as response:
+                response.raise_for_status()
+                return gemini_response(response, selected_model, streaming, on_delta, cancelled)
         return call_gemini_response(api_key, selected_model, prompt, system_prompt)
 
-    if provider_name == "groq":
-        api_key = os.getenv("GROQ_API_KEY", "")
-        base_url = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
-        selected_model = model or "mixtral-8x7b-32768"
-    elif provider_name == "deepseek":
-        api_key = os.getenv("DEEPSEEK_API_KEY", "")
-        base_url = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
-        selected_model = model or "deepseek-chat"
-    elif provider_name == "ollama":
-        api_key = os.getenv("OLLAMA_API_KEY", "ollama")
-        base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-        if base_url.endswith(":11434"):
-            base_url += "/v1"
-        selected_model = model or "qwen2.5:7b"
-    else:
-        api_key = os.getenv("OPENAI_API_KEY", "")
-        base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
-        selected_model = model or "gpt-4o"
+    api_key, base_url, selected_model = _compatible_connection(provider_name, model)
 
     if not api_key.strip():
         raise ValueError(f"Missing API key for provider: {provider_name}")
@@ -505,8 +528,14 @@ def _generate_single_response(
     create_args: Dict[str, Any] = {
         "model": selected_model,
         "messages": messages,
-        "temperature": 0,
     }
+    reasoning_model = provider_name == "openai" and selected_model.lower().startswith(("gpt-5", "o1", "o3", "o4"))
+    if not reasoning_model:
+        create_args["temperature"] = generation.temperature if generation else 0
+    elif generation and generation.reasoning not in {None, "off"}:
+        create_args["reasoning_effort"] = generation.reasoning
+    if generation and generation.max_output_tokens is not None:
+        create_args["max_completion_tokens" if reasoning_model else "max_tokens"] = generation.max_output_tokens
     if native_tools:
         create_args["tools"] = list(native_tools)
     # OpenAI supports native JSON Schema constrained output. Other compatible
@@ -521,6 +550,9 @@ def _generate_single_response(
                 "schema": output_contract.schema,
             },
         }
+    if on_delta is not None or cancelled is not None:
+        stream = client.chat.completions.create(**create_args, stream=True)
+        return _read_native_stream(stream, provider_name, selected_model, on_delta, cancelled)
     response = client.chat.completions.create(**create_args)
     choice = response.choices[0] if response.choices else None
     calls = () if choice is None or native_messages is None else tuple(
@@ -534,7 +566,63 @@ def _generate_single_response(
         usage=_usage_dict(getattr(response, "usage", None)),
         request_id=str(getattr(response, "_request_id", "") or ""),
         tool_calls=calls,
+        reasoning=getattr(choice.message, "reasoning_content", None) if choice and provider_name == "deepseek" else None,
     )
+
+
+def _read_native_stream(stream, provider, model, on_delta, cancelled):
+    text = []
+    calls = {}
+    usage = {}
+    finish = "unknown"
+    text_size = 0
+    reasoning_parts = []
+    reasoning_size = 0
+    try:
+        for chunk in stream:
+            if cancelled and cancelled():
+                raise LlmInvocationError("Turn cancelled", LlmErrorKind.CANCELLED)
+            usage = _usage_dict(getattr(chunk, "usage", None)) or usage
+            if not chunk.choices:
+                continue
+            choice = chunk.choices[0]
+            if choice.finish_reason:
+                finish = choice.finish_reason
+            delta = choice.delta
+            if delta.content:
+                text_size += len(delta.content)
+                if text_size > 2 * 1024 * 1024:
+                    raise LlmInvocationError("Streamed model text exceeds limits", LlmErrorKind.MALFORMED_RESPONSE)
+                text.append(delta.content)
+                if on_delta:
+                    on_delta("text", delta.content)
+            reasoning = getattr(delta, "reasoning_content", None)
+            if reasoning:
+                if provider == "deepseek":
+                    reasoning_size += len(reasoning)
+                    if reasoning_size > 2 * 1024 * 1024:
+                        raise LlmInvocationError("Streamed reasoning exceeds limits", LlmErrorKind.MALFORMED_RESPONSE)
+                    reasoning_parts.append(reasoning)
+                if on_delta:
+                    on_delta("thinking", reasoning)
+            for part in delta.tool_calls or ():
+                if type(part.index) is not int or not 0 <= part.index < 16:
+                    raise LlmInvocationError("Invalid streamed tool index", LlmErrorKind.MALFORMED_RESPONSE)
+                call = calls.setdefault(part.index, ["", "", ""])
+                if part.id:
+                    call[0] += part.id
+                if part.function:
+                    call[1] += part.function.name or ""
+                    call[2] += part.function.arguments or ""
+                if len(call[0]) > 256 or len(call[1]) > 256 or len(call[2]) > 32768:
+                    raise LlmInvocationError("Streamed tool call exceeds limits", LlmErrorKind.MALFORMED_RESPONSE)
+        if cancelled and cancelled():
+            raise LlmInvocationError("Turn cancelled", LlmErrorKind.CANCELLED)
+        return ProviderResponse("".join(text), provider, model, finish, usage,
+                                tool_calls=tuple(LlmToolCall(*calls[index]) for index in sorted(calls)),
+                                reasoning="".join(reasoning_parts) if reasoning_parts else None)
+    finally:
+        stream.close()
 
 _last_used_info = {"provider": "unknown", "model": "unknown"}
 
@@ -549,7 +637,12 @@ def skip_current_model():
     return None
 
 
-def invoke_llm(request: LlmRequest) -> LlmResult:
+def check_cancelled(cancelled):
+    if cancelled and cancelled():
+        raise LlmInvocationError("Turn cancelled", LlmErrorKind.CANCELLED)
+
+
+def invoke_llm(request: LlmRequest, *, on_delta=None, cancelled=None) -> LlmResult:
     """Invoke one provider through the normalized runtime seam.
 
     Explicit requests stay on their requested provider. The caller must opt
@@ -560,6 +653,9 @@ def invoke_llm(request: LlmRequest) -> LlmResult:
         raise LlmInvocationError("This provider has no native tool adapter", LlmErrorKind.INVALID_REQUEST)
     if request.native_tools is not None and request.fallback.allow_rotation:
         raise LlmInvocationError("Tool conversations keep their selected provider", LlmErrorKind.INVALID_REQUEST)
+    streaming = on_delta is not None
+    if streaming and (request.native_tools is None or request.fallback.max_retries):
+        raise LlmInvocationError("Streaming needs a fixed native request without retries", LlmErrorKind.INVALID_REQUEST)
     requested_rotation = request.provider == "rotation" or request.model == "rotation"
     if requested_rotation and not request.fallback.allow_rotation:
         raise LlmInvocationError(
@@ -581,9 +677,14 @@ def invoke_llm(request: LlmRequest) -> LlmResult:
     last_error: Optional[LlmInvocationError] = None
     for candidate in candidates:
         for attempt in range(request.fallback.max_retries + 1):
+            check_cancelled(cancelled)
             try:
                 native = {} if request.native_tools is None else {
                     "native_messages": request.messages, "native_tools": request.native_tools}
+                if streaming:
+                    native.update(on_delta=on_delta, cancelled=cancelled)
+                if request.profile.temperature or request.profile.max_output_tokens is not None or request.profile.reasoning is not None:
+                    native["generation"] = request.profile
                 provider_response = _generate_single_response(
                     candidate["provider"],
                     candidate["model"],
@@ -591,6 +692,7 @@ def invoke_llm(request: LlmRequest) -> LlmResult:
                     request.system_prompt,
                     request.output_contract, **native,
                 )
+                check_cancelled(cancelled)
                 return LlmResult(
                     text=provider_response.text,
                     provider=provider_response.provider,
@@ -601,11 +703,15 @@ def invoke_llm(request: LlmRequest) -> LlmResult:
                     request_id=provider_response.request_id,
                     retry_trace=retry_trace,
                     tool_calls=provider_response.tool_calls,
+                    reasoning=provider_response.reasoning,
                 )
             except KeyboardInterrupt:
                 raise
             except Exception as exc:
+                check_cancelled(cancelled)
                 error = exc if isinstance(exc, LlmInvocationError) else LlmInvocationError(str(exc), classify_exception(exc))
+                if error.kind == LlmErrorKind.CANCELLED:
+                    raise error
                 last_error = error
                 retry_trace.append({
                     "provider": candidate["provider"],
@@ -632,7 +738,8 @@ def invoke_llm(request: LlmRequest) -> LlmResult:
 
 
 def supports_native_tools(provider: str, model: str) -> bool:
-    return model != "rotation" and (provider or "openai").strip().lower() in {"openai", "deepseek", "groq", "ollama"}
+    name = (provider or "openai").strip().lower()
+    return model != "rotation" and (name in {"openai", "deepseek", "groq", "ollama", "anthropic", "gemini"} or endpoint(name) is not None)
 
 
 def validate_structured_output(text: str, contract: StructuredOutputContract) -> Dict[str, Any]:
@@ -666,14 +773,16 @@ def validate_structured_output(text: str, contract: StructuredOutputContract) ->
     return value
 
 
-def invoke_structured_llm(request: LlmRequest) -> tuple[LlmResult, Dict[str, Any]]:
+def invoke_structured_llm(request: LlmRequest, *, cancelled=None) -> tuple[LlmResult, Dict[str, Any]]:
     """Validate structured output and allow exactly one format-only repair."""
     if request.output_contract is None:
         raise ValueError("invoke_structured_llm requires an output contract")
-    result = invoke_llm(request)
+    options = {"cancelled": cancelled} if cancelled is not None else {}
+    result = invoke_llm(request, **options)
     try:
         return result, validate_structured_output(result.text, request.output_contract)
     except LlmInvocationError as validation_error:
+        check_cancelled(cancelled)
         repair_prompt = (
             "Your previous output did not satisfy the required JSON contract. "
             f"Return only a corrected JSON object for contract '{request.output_contract.name}'. "
@@ -688,7 +797,7 @@ def invoke_structured_llm(request: LlmRequest) -> tuple[LlmResult, Dict[str, Any
             fallback=request.fallback,
             output_contract=request.output_contract,
         )
-        repaired_result = invoke_llm(repair_request)
+        repaired_result = invoke_llm(repair_request, **options)
         try:
             structured = validate_structured_output(repaired_result.text, request.output_contract)
         except LlmInvocationError as repair_error:
@@ -699,8 +808,9 @@ def invoke_structured_llm(request: LlmRequest) -> tuple[LlmResult, Dict[str, Any
         repaired_result.retry_trace.append({"kind": "structured_repair", "attempt": "1"})
         return repaired_result, structured
 
-def generate_llm_text(provider: str, model: str, prompt: str, system_prompt: str = "") -> str:
+def generate_llm_text(provider: str, model: str, prompt: str, system_prompt: str = "", *, cancelled=None) -> str:
     global _last_used_info
+    check_cancelled(cancelled)
     # Check if rotation is requested
     is_rotation = (provider == "rotation" or model == "rotation")
     
@@ -711,13 +821,16 @@ def generate_llm_text(provider: str, model: str, prompt: str, system_prompt: str
         
         last_error = None
         for m_info in available_models:
+            check_cancelled(cancelled)
             try:
                 res = _generate_single_llm(m_info["provider"], m_info["model"], prompt, system_prompt)
+                check_cancelled(cancelled)
                 _last_used_info = {"provider": m_info["provider"], "model": m_info["model"]}
                 return res
             except KeyboardInterrupt:
                 raise
             except Exception as e:
+                check_cancelled(cancelled)
                 # Any error triggers rotation in this mode
                 error_msg = str(e)
                 print(f"Error on {m_info['provider']}:{m_info['model']}: {error_msg}. Trying next available model...")
@@ -730,13 +843,15 @@ def generate_llm_text(provider: str, model: str, prompt: str, system_prompt: str
     # Standard call: if it fails for any reason, we attempt the rotation strategy as a fallback
     try:
         res = _generate_single_llm(provider, model, prompt, system_prompt)
+        check_cancelled(cancelled)
         _last_used_info = {"provider": provider, "model": model}
         return res
     except KeyboardInterrupt:
         raise
     except Exception as e:
+        check_cancelled(cancelled)
         print(f"Call to {provider}:{model} failed: {e}. Falling back to rotation strategy...")
         # Optional: mark the current specific model as cooldown so rotation doesn't retry it immediately
         _rotator.mark_cooldown(provider, model)
-        return generate_llm_text("rotation", "rotation", prompt, system_prompt)
+        return generate_llm_text("rotation", "rotation", prompt, system_prompt, cancelled=cancelled)
 

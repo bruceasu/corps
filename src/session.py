@@ -1,10 +1,14 @@
+import html
+import hashlib
 import os
 import json
 import tempfile
 from pathlib import Path
 from dataclasses import dataclass, field
+from contextlib import contextmanager
 from datetime import datetime
 from typing import List, Dict, Any, Optional
+from uuid import uuid4
 
 @dataclass
 class ChatMessage:
@@ -13,17 +17,27 @@ class ChatMessage:
     timestamp: str = field(default_factory=lambda: datetime.now().isoformat())
     tool_calls: List[Dict[str, str]] = field(default_factory=list)
     tool_call_id: Optional[str] = None
+    id: str = field(default_factory=lambda: uuid4().hex)
+    parent: Optional[str] = None
+    first_kept: Optional[str] = None
+    images: List[Dict[str, str]] = field(default_factory=list)
 
     def to_dict(self):
         data = {
             "role": self.role,
             "content": self.content,
-            "timestamp": self.timestamp
+            "timestamp": self.timestamp,
+            "id": self.id,
+            "parent": self.parent,
         }
         if self.tool_calls:
             data["tool_calls"] = self.tool_calls
         if self.tool_call_id:
             data["tool_call_id"] = self.tool_call_id
+        if self.first_kept:
+            data["first_kept"] = self.first_kept
+        if self.images:
+            data["images"] = self.images
         return data
 
     @classmethod
@@ -34,20 +48,61 @@ class ChatMessage:
             timestamp=data.get("timestamp", datetime.now().isoformat()),
             tool_calls=data.get("tool_calls", []),
             tool_call_id=data.get("tool_call_id"),
+            id=data.get("id") or uuid4().hex,
+            parent=data.get("parent"),
+            first_kept=data.get("first_kept"),
+            images=data.get("images", []),
         )
 
 class ChatSession:
     def __init__(self, name: str):
         self.name = name
-        self.messages: List[ChatMessage] = []
+        self.cwd = str(Path.cwd().resolve())
+        self.entries: Dict[str, ChatMessage] = {}
+        self.head: Optional[str] = None
+        self._saved_path = None
+        self._saved_digest = None
 
-    def add_message(self, role: str, content: str, *, tool_calls=None, tool_call_id=None):
-        self.messages.append(ChatMessage(role, content, tool_calls=tool_calls or [], tool_call_id=tool_call_id))
+    @property
+    def messages(self) -> List[ChatMessage]:
+        branch = []
+        cursor = self.head
+        while cursor is not None:
+            row = self.entries[cursor]
+            branch.append(row)
+            cursor = row.parent
+        return branch[::-1]
+
+    def add_message(self, role: str, content: str, *, tool_calls=None, tool_call_id=None, first_kept=None, images=None):
+        message = ChatMessage(role, content, tool_calls=tool_calls or [], tool_call_id=tool_call_id,
+                              parent=self.head, first_kept=first_kept, images=images or [])
+        self.entries[message.id] = message
+        self.head = message.id
+        return message
+
+    def switch(self, entry_id):
+        if entry_id is not None and entry_id not in self.entries:
+            raise ValueError("Session entry does not exist")
+        self.head = entry_id
+
+    def clone(self, name):
+        return ChatSession.from_dict({"name": name, "cwd": self.cwd, "head": self.head,
+                                      "entries": [row.to_dict() for row in self.messages]})
+
+    def context(self):
+        branch = self.messages
+        summary = next((row for row in reversed(branch) if row.role == "compaction"), None)
+        if summary is None:
+            return None, branch
+        cut = next(index for index, row in enumerate(branch) if row.id == summary.first_kept)
+        return summary, [row for index, row in enumerate(branch)
+                         if row.role == "system" or index >= cut and row.role != "compaction"]
 
     def to_transcript(self) -> str:
         transcript = []
         for msg in self.messages:
-            transcript.append(f"{msg.role.upper()}: {msg.content}")
+            if msg.role not in {"compaction", "branch-summary"}:
+                transcript.append(f"{msg.role.upper()}: {msg.content}")
         return "\n\n".join(transcript)
 
     def rename(self, new_name: str):
@@ -57,14 +112,50 @@ class ChatSession:
     def to_dict(self):
         return {
             "name": self.name,
-            "messages": [msg.to_dict() for msg in self.messages]
+            "cwd": self.cwd,
+            "head": self.head,
+            "entries": [msg.to_dict() for msg in self.entries.values()],
         }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]):
         session = cls(name=data["name"])
-        session.messages = [ChatMessage.from_dict(m) for m in data.get("messages", [])]
+        session.cwd = data.get("cwd")
+        if "entries" not in data:
+            for raw in data.get("messages", []):
+                row = ChatMessage.from_dict(raw)
+                row.parent = session.head
+                session.entries[row.id] = row
+                session.head = row.id
+            return session
+        for raw in data["entries"]:
+            row = ChatMessage.from_dict(raw)
+            if row.id in session.entries or row.parent is not None and row.parent not in session.entries:
+                raise ValueError("Invalid session tree")
+            if row.role == "compaction":
+                cursor = row.parent
+                while cursor is not None and cursor != row.first_kept:
+                    cursor = session.entries[cursor].parent
+                if cursor is None:
+                    raise ValueError("Invalid compaction boundary")
+            session.entries[row.id] = row
+        session.switch(data.get("head"))
         return session
+
+    def export(self, path):
+        if path.suffix.lower() == ".jsonl":
+            rows = [{"type": "corps-session", "name": self.name, "head": self.head},
+                    *(row.to_dict() for row in self.messages)]
+            text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+        elif path.suffix.lower() == ".html":
+            title = html.escape(self.name)
+            body = "\n".join(f"<h2>{html.escape(row.role)}</h2><pre>{html.escape(row.content)}</pre>"
+                             for row in self.messages)
+            text = f'<!doctype html><meta charset="utf-8"><title>{title}</title><h1>{title}</h1>{body}'
+        else:
+            raise ValueError("Choose a .jsonl or .html destination")
+        with path.open("x", encoding="utf-8") as stream:
+            stream.write(text)
 
 class SessionManager:
     """Manages session persistence, archiving, and listing."""
@@ -82,62 +173,117 @@ class SessionManager:
         self.archive_dir.mkdir(parents=True, exist_ok=True)
 
     def get_session_path(self, name: str) -> Path:
-        return self.session_dir / f"{name}.json"
+        return self.session_dir / self._filename(name)
 
     def get_archive_path(self, name: str) -> Path:
-        return self.archive_dir / f"{name}.json"
+        return self.archive_dir / self._filename(name)
 
-    def save_session(self, session: ChatSession) -> Path:
+    @staticmethod
+    def _filename(name):
+        if not name or name in {".", ".."} or any(char in name for char in '/\\:*?"<>|\0'):
+            raise ValueError("Provide a simple session name")
+        return f"{name}.json"
+
+    def save_session(self, session: ChatSession, *, overwrite=True) -> Path:
         path = self.get_session_path(session.name)
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as f:
-            temporary = Path(f.name)
-        try:
-            temporary.write_text(json.dumps(session.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(temporary, path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        data = json.dumps(session.to_dict(), ensure_ascii=False, indent=2).encode("utf-8")
+        with self._write_lock():
+            if path.is_file():
+                if not overwrite or session._saved_path != path:
+                    raise FileExistsError(f"Session '{session.name}' already exists")
+                if hashlib.sha256(path.read_bytes()).digest() != session._saved_digest:
+                    raise RuntimeError("Session changed in another process. Reload or clone it before saving.")
+            elif session._saved_path == path:
+                raise FileNotFoundError("Session moved or was deleted. Clone it to preserve your work.")
+            file = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+            try:
+                temporary = Path(file.name)
+                with file:
+                    file.write(data)
+                    file.flush()
+                    os.fsync(file.fileno())
+                os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        session._saved_path = path
+        session._saved_digest = hashlib.sha256(data).digest()
         return path
+
+    def remove_if_unchanged(self, path, digest):
+        with self._write_lock():
+            if path.is_file() and digest is not None and hashlib.sha256(path.read_bytes()).digest() == digest:
+                path.unlink()
+
+    @contextmanager
+    def _write_lock(self):
+        lock_file = self.session_dir / ".write.lock"
+        with lock_file.open("a+b") as stream:
+            stream.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                yield
+            finally:
+                stream.seek(0)
+                if os.name == "nt":
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
     def load_session(self, name: str) -> ChatSession:
         path = self.get_session_path(name)
         if not path.is_file():
             raise FileNotFoundError(f"Session '{name}' not found.")
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return ChatSession.from_dict(data)
+        raw = path.read_bytes()
+        session = ChatSession.from_dict(json.loads(raw.decode("utf-8-sig")))
+        session.name = name
+        session._saved_path = path
+        session._saved_digest = hashlib.sha256(raw).digest()
+        return session
 
     def delete_session(self, name: str):
-        path = self.get_session_path(name)
-        if path.is_file():
-            path.unlink()
-        else:
-            raise FileNotFoundError(f"Session '{name}' not found.")
+        with self._write_lock():
+            self.get_session_path(name).unlink()
 
     def archive_session(self, name: str):
         src = self.get_session_path(name)
         dst = self.get_archive_path(name)
-        if src.is_file():
-            src.replace(dst)
-        else:
-            raise FileNotFoundError(f"Session '{name}' not found.")
+        self._move(src, dst)
 
     def unarchive_session(self, name: str):
         src = self.get_archive_path(name)
         dst = self.get_session_path(name)
-        if src.is_file():
-            src.replace(dst)
-        else:
-            raise FileNotFoundError(f"Archived session '{name}' not found.")
+        self._move(src, dst)
 
     def delete_archive(self, name: str):
-        path = self.get_archive_path(name)
-        if path.is_file():
-            path.unlink()
-        else:
-            raise FileNotFoundError(f"Archived session '{name}' not found.")
+        with self._write_lock():
+            self.get_archive_path(name).unlink()
 
-    def list_sessions(self) -> List[Path]:
-        return sorted(self.session_dir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True)
+    def _move(self, source, target):
+        with self._write_lock():
+            if target.exists():
+                raise FileExistsError(f"Session '{target.stem}' already exists at the destination")
+            source.replace(target)
+
+    def list_sessions(self, cwd=None) -> List[Path]:
+        paths = sorted(self.session_dir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True)
+        if cwd is None:
+            return paths
+        project = os.path.normcase(str(Path(cwd).resolve()))
+        matches = []
+        for path in paths:
+            try:
+                with path.open(encoding="utf-8") as stream:
+                    source = json.load(stream).get("cwd")
+            except (OSError, ValueError):
+                continue
+            if isinstance(source, str) and os.path.normcase(source) == project:
+                matches.append(path)
+        return matches
 
     def list_archives(self) -> List[Path]:
         return sorted(self.archive_dir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True)

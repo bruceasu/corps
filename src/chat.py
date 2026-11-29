@@ -1,8 +1,10 @@
 import os
+import asyncio
 import re
 import sys
 import json
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -18,6 +20,7 @@ try:
     _PROMPT_TOOLKIT_AVAILABLE = True
 except Exception:
     _PROMPT_TOOLKIT_AVAILABLE = False
+    Completer = object
 
 try:
     from rich.console import Console
@@ -32,10 +35,11 @@ except ImportError:
 
 from pathlib import Path as _Path_for_env
 from datetime import datetime
+from uuid import uuid4
 
 import chat_helper_lib
 from chat_cmds import ChatCliCommandsMixin
-from _runtime.llm_runtime import generate_llm_text
+from _runtime.llm_runtime import generate_llm_text, supports_native_tools
 from _runtime.mcp_runtime import mcp_manager
 from orchestrator import DPEFOrchestrator
 from session import ChatSession, SessionManager
@@ -149,12 +153,12 @@ class CommandCompleter(Completer):
             return
 
 class ChatCli(ChatCliCommandsMixin):
-    def __init__(self, provider: str, model: str,knowledge_dir: Path, system:str = None):
+    def __init__(self, provider: str, model: str, knowledge_dir: Path, system: str = None, *, session_manager=None):
         self.provider = provider
         self.model = model
         self.knowledge_store = ProblemKnowledgeStore(knowledge_dir)
-        self.session_manager = SessionManager()
-        self.session = ChatSession(f"session-{datetime_now_str()}")
+        self.session_manager = session_manager or SessionManager()
+        self.session = ChatSession(f"session-{datetime_now_str()}-{uuid4().hex[:8]}")
         self.console = Console() if _RICH_AVAILABLE else None
         self.orchestrator = DPEFOrchestrator(
             knowledge_store=self.knowledge_store,
@@ -162,11 +166,18 @@ class ChatCli(ChatCliCommandsMixin):
         self.danger_mode = False  # Default to safe mode
         self._current_status = None # Track rich status object
         self.last_target_lang = None # For /translate memory
+        self._turn_control = None
+        self._next_draft = ""
+        self._stream_text = ""
+        self.show_thinking = False
+        self.system = system
+        self.persist = True
+        self.resources = None
         
         # Setup history file
-        history_dir = Path.home() / ".config" / "corps"
+        history_dir = self.session_manager.session_dir.parent
         history_dir.mkdir(parents=True, exist_ok=True)
-        self.history = FileHistory(str(history_dir / "history.txt"))
+        self.history = FileHistory(str(history_dir / "history.txt")) if _PROMPT_TOOLKIT_AVAILABLE else None
 
         self.command_meta = {
             "help": "Show detailed help for all commands",
@@ -201,6 +212,21 @@ class ChatCli(ChatCliCommandsMixin):
             "rename": "Rename current session: /rename <new_name>",
             "next-model": "Switch to the next available model in rotation"
         }
+        self.command_meta.update({
+            "new": "Start a new session: /new [name]", "name": "Rename this session", "session": "Show session information",
+            "tree": "List the session tree or select a point: /tree [number] [--summarize]",
+            "fork": "Fork from a point: /fork <name> [number]", "clone": "Copy the active branch: /clone <name>",
+            "compact": "Summarize older context: /compact [focus]", "export": "Export to a new .html or .jsonl file",
+            "abort": "Stop the active turn", "follow": "Queue a prompt after the active turn",
+            "steer": "Guide the next model response", "thinking": "Set thinking visibility: /thinking [on|off]",
+            "reload": "Reload local prompts, skills and trusted extensions", "settings": "Show active settings",
+            "theme": "Select a local theme: /theme <name>", "copy": "Copy the last answer to your clipboard",
+            "tools": "Expand or collapse tool output", "models": "List configured model IDs",
+            "login": "Enter an API key for this process", "logout": "Remove a provider's API key from this process",
+        })
+        self._builtin_commands = self.command_meta.copy()
+        self.tool_output_expanded = False
+        self.theme = {"accent": "cyan", "assistant": "blue"}
         if system:
             self.session.add_message("system", system)
 
@@ -214,7 +240,7 @@ class ChatCli(ChatCliCommandsMixin):
                 f"[dim]Commands:{builtin_cmds}[/]\n"
                 f"[dim]Tips: {tips} [/]\n"
                 "[dim]Special: use @filename to include file content.",
-                border_style="cyan", padding=(1, 2)
+                border_style=self.theme["accent"], padding=(1, 2)
             ))
         else:
             for line in self._build_startup_banner():
@@ -223,10 +249,19 @@ class ChatCli(ChatCliCommandsMixin):
             print(f"Tips: {tips}\n")
             print("Special: use @filename to include file content.")
 
+        if _PROMPT_TOOLKIT_AVAILABLE and sys.stdin.isatty() and sys.stdout.isatty():
+            from terminal_agent import run_terminal
+            asyncio.run(run_terminal(self))
+            return
+
         while True:
             try:
                 user_input = self._read_input()
                 if not user_input:
+                    continue
+                expanded = self._resource_prompt(user_input)
+                if expanded is not None:
+                    self._complete_turn(expanded)
                     continue
 
                 if user_input.startswith("/") or user_input.startswith("!"):
@@ -234,49 +269,7 @@ class ChatCli(ChatCliCommandsMixin):
                         break
                     continue
 
-                processed_input = self._process_file_references(user_input)
-                self.session.add_message("user", processed_input)
-                self._save_session(quiet=True) # Save immediately after user input
-
-                answer = ""
-                if self.console:
-                    self._current_status = self.console.status("[bold blue]Thinking...[/]", spinner="dots")
-                    self._current_status.start()
-                    try:
-                        answer = self.orchestrator.run_task(
-                            self.session, 
-                            self.provider, 
-                            self.model, 
-                            observer=self,
-                            confirm_func=self.confirm_action,
-                            checkpoint=lambda: self.session_manager.save_session(self.session),
-                        )
-                    finally:
-                        self._current_status.stop()
-                        self._current_status = None
-                else:
-                    print("\nThinking...")
-                    answer = self.orchestrator.run_task(
-                        self.session, 
-                        self.provider, 
-                        self.model, 
-                        observer=self,
-                        confirm_func=self.confirm_action,
-                        checkpoint=lambda: self.session_manager.save_session(self.session),
-                    )
-                
-                self.session.add_message("assistant", answer)
-                self._save_session(quiet=True) # Save again after assistant response
-
-                if self.console:
-                    self.console.print(Panel(
-                        Markdown(answer),
-                        title="[bold blue]Assistant[/]",
-                        border_style="blue",
-                        padding=(1, 2)
-                    ))
-                else:
-                    print(f"\n{answer}\n")
+                self._complete_turn(user_input)
 
             except KeyboardInterrupt:
                 if self.console:
@@ -291,6 +284,71 @@ class ChatCli(ChatCliCommandsMixin):
                 else:
                     print(f"\nError: {e}")
 
+    def _checkpoint(self):
+        if self.persist:
+            self.session_manager.save_session(self.session)
+
+    def _complete_turn(self, text, control=None, confirm=None):
+        if control is not None and control.stop.is_set():
+            return
+        self._stream_text = ""
+        if self.resources is not None:
+            self.resources.notify("agent_start", cwd=str(Path.cwd()))
+        native = supports_native_tools(self.provider, self.model)
+        images = [] if native else None
+        processed = self._process_file_references(text, images=images)
+        self.session.add_message("user", processed, images=images)
+        self._checkpoint()
+        answer = self.orchestrator.run_task(
+            self.session, self.provider, self.model, observer=self, confirm_func=confirm or self.confirm_action,
+            checkpoint=self._checkpoint, control=control,
+            on_delta=self.on_delta if native else None,
+        )
+        self.session.add_message("assistant", answer)
+        self._checkpoint()
+        if self.resources is not None:
+            self.resources.notify("agent_end", answer=answer)
+        if self._stream_text and answer == self._stream_text:
+            print(flush=True)
+        elif self.console:
+            self.console.print(Panel(Markdown(answer), title="Assistant", border_style=self.theme["assistant"], padding=(1, 2)))
+        else:
+            print(f"\n{answer}\n")
+
+    def on_delta(self, kind, text):
+        if kind == "text":
+            self._stream_text += text
+        elif kind == "thinking" and not self.show_thinking:
+            return
+        safe = "".join(char for char in text if char in "\t\n" or char.isprintable())
+        print(safe, end="" if kind in {"text", "thinking"} else "\n", flush=True)
+
+    def use_resources(self, resources):
+        self.resources = self.orchestrator.resources = resources
+        self.command_meta.clear()
+        self.command_meta.update(self._builtin_commands)
+        for name, (description, _) in (*resources.templates.items(), *resources.commands.items()):
+            self.command_meta.setdefault(name, description)
+        for name, (description, _, _) in resources.skills.items():
+            self.command_meta.setdefault("skill:" + name, description)
+        self.show_thinking = bool(resources.settings.get("showThinking", self.show_thinking))
+        if resources.settings.get("theme"):
+            self.theme = resources.theme(resources.settings["theme"])
+
+    def _resource_prompt(self, text):
+        if self.resources is None or not text.startswith("/") or not text[1:].strip():
+            return None
+        parts = text[1:].split(None, 1)
+        command, arguments = parts[0], parts[1] if len(parts) > 1 else ""
+        if command in self._builtin_commands or command in self.resources.commands:
+            return None
+        if command in self.resources.templates:
+            return self.resources.expand(command, arguments)
+        if command.startswith("skill:") and command[6:] in self.resources.skills:
+            _, path, body = self.resources.skills[command[6:]]
+            return f"Use this skill for the request.\n\nSkill file: {path}\n{body}\n\nRequest: {arguments}"
+        return None
+
     def _build_startup_banner(self) -> list[str]:
         return [
             f"Chat session started: {self.session.name}",
@@ -300,40 +358,29 @@ class ChatCli(ChatCliCommandsMixin):
 
     def _read_input(self) -> str:
         prompt = self._build_prompt_label()
-        
-        if _PROMPT_TOOLKIT_AVAILABLE:
-            completer = CommandCompleter(self.command_meta, self.session_manager)
-            # Wrap with FuzzyCompleter for better matching
-            fuzzy_completer = FuzzyCompleter(completer)
-            session = PromptSession(
-                multiline=True, 
-                key_bindings=self._build_prompt_key_bindings(),
-                completer=fuzzy_completer,
-                complete_while_typing=True,
-                history=self.history,
-                complete_style=CompleteStyle.MULTI_COLUMN,
-                reserve_space_for_menu=6
-            )
-            try:
-                return session.prompt(prompt)
-            except KeyboardInterrupt:
-                raise
-            except EOFError:
-                raise
-
         return self._read_multiline_prompt(input, prompt)
+
+    def _prompt_session(self):
+        return PromptSession(multiline=True, key_bindings=self._build_prompt_key_bindings(),
+            completer=FuzzyCompleter(CommandCompleter(self.command_meta, self.session_manager)),
+            complete_while_typing=True, history=self.history, complete_style=CompleteStyle.MULTI_COLUMN,
+            reserve_space_for_menu=6)
 
     def _build_prompt_label(self) -> str:
         return f"{self.session.name} > [{self._build_prompt_hint()}] \n"
 
     def _build_prompt_hint(self) -> str:
-        return "Enter 换行, Alt+S 发送, Alt+Q退出"
+        if getattr(self, "_turn_control", None) is not None:
+            return "Enter 插话 · Alt+Enter 排队 · Alt+↑ 取回 · Esc 停止"
+        return "Enter 发送 · Alt+J 换行 · Alt+Q 退出"
 
     def _build_prompt_key_bindings(self):
         key_bindings = KeyBindings()
+        resources = getattr(self, "resources", None)
+        keys = resources.keys if resources is not None else lambda feature, *default: default
 
 
-        @key_bindings.add("enter")
+        @key_bindings.add(*keys("tui.input.submit", "enter"))
         def _(event):
             buffer = event.app.current_buffer
             
@@ -342,14 +389,30 @@ class ChatCli(ChatCliCommandsMixin):
                 buffer.apply_completion(buffer.complete_state.current_completion)
                 return
 
-            text = buffer.text.lstrip()
+            buffer.validate_and_handle()
 
-            if text.endswith("\\"):
-                buffer.insert_text("\n")
-            elif text.startswith("/") or text.startswith("!"):
-                buffer.validate_and_handle()
-            else:
-                buffer.insert_text("\n")
+        @key_bindings.add("escape", "j")
+        def _(event):
+            event.current_buffer.insert_text("\n")
+
+        @key_bindings.add(*keys("app.message.followUp", "escape", "enter"))
+        @key_bindings.add("c-q")
+        def _(event):
+            if self._turn_control is not None and event.current_buffer.text.strip():
+                event.app.exit(result="/follow " + event.current_buffer.text)
+
+        @key_bindings.add("escape", "up")
+        def _(event):
+            if self._turn_control is not None:
+                drafts = self._turn_control.recover()
+                if drafts:
+                    event.current_buffer.insert_text("\n\n".join(drafts))
+
+        @key_bindings.add(*keys("app.interrupt", "escape"))
+        def _(event):
+            if self._turn_control is not None:
+                self._next_draft = event.current_buffer.text
+                event.app.exit(result="/abort")
 
         @key_bindings.add("escape", "escape")
         def _(event):
@@ -365,6 +428,22 @@ class ChatCli(ChatCliCommandsMixin):
         def _(event):
             """Alt+S (Escape then s) submits the current multiline buffer."""
             event.app.current_buffer.validate_and_handle()
+
+        @key_bindings.add("c-o")
+        def _(event):
+            self._cmd_tools("")
+
+        @key_bindings.add(*keys("app.thinking.toggle", "c-t"))
+        def _(event):
+            self._cmd_thinking("")
+
+        @key_bindings.add("c-x")
+        def _(event):
+            if self._turn_control is None:
+                try:
+                    self._cmd_copy("")
+                except (ValueError, OSError, subprocess.SubprocessError) as error:
+                    print(error)
 
         @key_bindings.add("escape", "q") # "c-q" 容易冲突，改为 "escape q"
         def _(event):
@@ -415,7 +494,8 @@ class ChatCli(ChatCliCommandsMixin):
 
     def _handle_command(self, cmd_line: str) -> bool:
         if cmd_line.startswith("!"):
-            shell_cmd = cmd_line[1:].strip()
+            private = cmd_line.startswith("!!")
+            shell_cmd = cmd_line[2 if private else 1:].strip()
             if not shell_cmd:
                 print("Error: Provide shell command after !")
                 return False
@@ -432,12 +512,27 @@ class ChatCli(ChatCliCommandsMixin):
 
             print(f"Executing shell command: {shell_cmd}")
             try:
-                subprocess.run(shell_cmd, shell=True, check=False)
+                if private:
+                    subprocess.run(shell_cmd, shell=True, check=False)
+                else:
+                    with tempfile.TemporaryFile() as output:
+                        result = subprocess.run(shell_cmd, shell=True, stdout=output, stderr=subprocess.STDOUT,
+                                                check=False, timeout=60)
+                        output.seek(0)
+                        payload = output.read(16385)
+                    receipt = payload[:16384].decode(errors="replace")
+                    if len(payload) > 16384:
+                        receipt += "\n[Output truncated]"
+                    self.session.add_message("shell", f"Command: {shell_cmd}\nExit: {result.returncode}\n{receipt}")
+                    self._checkpoint()
+                    print(receipt)
             except Exception as e:
                 print(f"Error executing shell command: {e}")
             return False
 
         parts = cmd_line[1:].split(None, 1)
+        if not parts:
+            return False
         cmd = parts[0].lower()
         args = parts[1] if len(parts) > 1 else ""
 
@@ -445,11 +540,14 @@ class ChatCli(ChatCliCommandsMixin):
         handler = getattr(self, handler_name, None)
         if handler:
             return bool(handler(args))
+        if self.resources is not None and cmd in self.resources.commands:
+            self.resources.commands[cmd][1](args)
+            return False
 
         print(f"Unknown command: /{cmd}. Type /help for assistance.")
         return False
 
-    def _process_file_references(self, text: str) -> str:
+    def _process_file_references(self, text: str, *, images=None) -> str:
         def log_fn(file_path: str, msg: str):
             if self.console:
                 if msg.startswith("Failed"):
@@ -458,7 +556,7 @@ class ChatCli(ChatCliCommandsMixin):
                     self.console.print(f"[dim]{msg}[/]")
             else:
                 print(msg)
-        return chat_helper_lib.resolve_file_references(text, log_fn=log_fn)
+        return chat_helper_lib.resolve_file_references(text, log_fn=log_fn, images=images)
 
 
 
@@ -473,6 +571,7 @@ class ChatCli(ChatCliCommandsMixin):
                 print(f"  {item}")
 
     def on_action_started(self, action: Dict[str, Any]):
+        self._stream_text = ""
         if self.console:
             self.console.print(f"\n[bold green]>> Executing:[/] [cyan]{action['action']}:{action['name']}[/]")
         else:
@@ -482,9 +581,9 @@ class ChatCli(ChatCliCommandsMixin):
         if result.get("ok"):
             output = result.get('output', '')
             if isinstance(output, str):
-                preview = output[:200]
+                preview = output[:4000 if self.tool_output_expanded else 200]
             else:
-                preview = str(output)[:200]
+                preview = str(output)[:4000 if self.tool_output_expanded else 200]
             if self.console:
                 self.console.print(f"  [bold green]SUCCESS:[/] [dim]{preview}...[/]")
             else:
@@ -496,6 +595,8 @@ class ChatCli(ChatCliCommandsMixin):
                 print(f"FAILED: {result.get('error')}")
 
     def _save_session(self, quiet: bool = False):
+        if not self.persist:
+            return
         try:
             path = self.session_manager.save_session(self.session)
             if not quiet:
@@ -508,15 +609,14 @@ class ChatCli(ChatCliCommandsMixin):
             if not quiet:
                 print(f"Error auto-saving session: {e}")
 
+    def requires_confirmation(self, action):
+        return (action.get("action", "tool") != "tool" or action.get("name", "").startswith("extension:")) and not self.danger_mode
+
     def confirm_action(self, action: Dict[str, Any]) -> bool:
         action_type = action.get("action", "tool")
         
         # 1. Trusted built-in tools do not need confirmation
-        if action_type == "tool":
-            return True
-            
-        # 2. If danger mode is ON, auto-confirm everything else
-        if self.danger_mode:
+        if not self.requires_confirmation(action):
             return True
             
         # 3. Otherwise, manual confirmation for skills/external commands

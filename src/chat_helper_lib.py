@@ -1,5 +1,6 @@
 import os
 import re
+import base64
 from pathlib import Path
 from typing import Any, Tuple, Callable
 
@@ -15,7 +16,7 @@ def _invoke_text(provider: str, model: str, content: str, system_prompt: str = "
         profile=GenerationProfile(name=profile, temperature=0.7 if profile == "creative" else 0.0),
     )).text
 
-def resolve_file_references(text: str, log_fn: Callable[[str, str], None] = None) -> str:
+def resolve_file_references(text: str, log_fn: Callable[[str, str], None] = None, *, images=None) -> str:
     """
     Parse @filename references in text and inject file contents.
     
@@ -23,17 +24,33 @@ def resolve_file_references(text: str, log_fn: Callable[[str, str], None] = None
     :param log_fn: Optional callback taking (filepath, message_or_error) for logging
     :return: Processed text with file contents injected
     """
-    pattern = r"@([a-zA-Z0-9._/\\-]+)"
+    pattern = r'(?<![\w@])@(?:"([^"\r\n]+)"|([^\s`"<>|]+))'
     matches = re.finditer(pattern, text)
     result = text
     offset = 0
     for match in matches:
-        file_path = match.group(1)
-        path = Path(file_path)
+        file_path = match.group(1) or match.group(2)
+        path = Path(file_path).expanduser()
         if path.is_file():
             try:
-                content = path.read_text(encoding="utf-8")
-                injection = f"\n[File Context: {file_path}]\n```\n{content}\n```\n"
+                mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}.get(path.suffix.lower())
+                if mime and images is not None:
+                    if len(images) >= 4:
+                        raise ValueError("A prompt can include up to four images")
+                    limit = 2 * 1024 * 1024
+                    with path.open("rb") as stream:
+                        payload = stream.read(limit + 1)
+                    if len(payload) > limit:
+                        raise ValueError("Image attachment exceeds 2 MiB")
+                    images.append({"mime": mime, "data": base64.b64encode(payload).decode("ascii")})
+                    injection = f" [Image attachment: {file_path}] "
+                else:
+                    with path.open("rb") as stream:
+                        payload = stream.read(65537)
+                    if len(payload) > 65536:
+                        raise ValueError("Text attachment exceeds 64 KiB")
+                    content = payload.decode("utf-8-sig")
+                    injection = f"\n[File Context: {file_path}]\n```\n{content}\n```\n"
                 if log_fn:
                     log_fn(file_path, f"Loaded context from: {file_path}")
                 else:
