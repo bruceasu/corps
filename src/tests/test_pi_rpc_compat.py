@@ -272,7 +272,8 @@ class PiExchangeTest(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv("CORPS_PI_CHECKOUT"), "set CORPS_PI_CHECKOUT to run against the upstream CLI")
 class LivePiRpcTest(unittest.TestCase):
-    def clients(self, stack, base_url=None, reads=False, extra_models=(), settings=None, root=None, records=None, extra_env=None):
+    def clients(self, stack, base_url=None, reads=False, extra_models=(), settings=None, root=None, records=None, extra_env=None,
+                extensions=None):
         root = root or Path(stack.enter_context(tempfile.TemporaryDirectory()))
         source = root / "source.jsonl"
         write_jsonl(source, records or branch_fixture(root))
@@ -303,18 +304,153 @@ class LivePiRpcTest(unittest.TestCase):
             if settings:
                 (config / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
             arguments = ["--mode", "rpc", "--provider", provider, "--model", model]
+            extension_args = ["--extension", str(extensions[kind])] if extensions else ["--no-extensions"]
             if kind == "pi":
                 cmd = [shutil.which("node"), "--import", (upstream / "src/experimental/source-resolver.ts").as_uri(),
-                       str(upstream / "src/cli.ts"), "--offline", "--no-extensions",
+                       str(upstream / "src/cli.ts"), "--offline", *extension_args,
                        *(["--tools", "read"] if reads else ["--no-tools"]), "--no-skills",
                        "--no-prompt-templates", "--session", str(exported), "--session-dir", str(config), *arguments]
             else:
-                cmd = [sys.executable, "-B", str(SRC / "main.py"), "--no-mcp", "--no-extensions", "--session",
+                cmd = [sys.executable, "-B", str(SRC / "main.py"), "--no-mcp", *extension_args, "--session",
                        "fixture", "--session-dir", str(sessions), "--knowledge-dir", str(config / "knowledge"), *arguments]
             client = RpcClient(cmd, root, env)
             stack.callback(client.close)
             clients.append(client)
         return clients
+
+    def test_terminal_dialog_keys_match_pi_components(self):
+        import asyncio
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from terminal_agent import terminal_dialog
+
+        cases = [
+            ("select", ["\r"], "first"), ("select", ["\x1b[B", "\r"], "second"),
+            ("select", ["j", "j", "j", "k", "\r"], "second"), ("select", ["\x1b"], None),
+            ("input", ["草", "稿", "\r"], "草稿"), ("input", ["\r"], ""),
+            ("input", ["x", "\x03"], None), ("editor", ["\n", "B", "\r"], "A\nB"),
+            ("editor", ["\x1b[13;2u", "B", "\r"], "A\nB"), ("editor", ["\x1b"], None)]
+        upstream = Path(os.environ["CORPS_PI_CHECKOUT"]) / "packages/coding-agent"
+        script = """
+import { readFileSync } from "node:fs";
+import { ProcessTerminal, TuiMainScreen } from "@earendil-works/pi-tui";
+import { KeybindingsManager } from "./src/core/keybindings.ts";
+import { initTheme } from "./src/modes/interactive/theme/theme.ts";
+import { ExtensionSelectorComponent } from "./src/modes/interactive/components/extension-selector.ts";
+import { ExtensionEditorComponent } from "./src/modes/interactive/components/extension-editor.ts";
+import { ExtensionInputComponent } from "./src/modes/interactive/components/extension-input.ts";
+initTheme("dark");
+const tui = new TuiMainScreen(new ProcessTerminal());
+const result = JSON.parse(readFileSync(0, "utf8")).map(([method, keys]) => {
+    let value;
+    const submit = (v) => {value = v}, cancel = () => {value = null};
+    const dialog = method === "editor" ? new ExtensionEditorComponent(tui, new KeybindingsManager(), "Edit", "A", submit, cancel)
+        : method === "select" ? new ExtensionSelectorComponent("Select", ["first", "second", "third"], submit, cancel)
+        : new ExtensionInputComponent("Input", undefined, submit, cancel);
+    for (const key of keys) dialog.handleInput(key);
+    if (value === undefined) throw new Error(method + " did not finish");
+    return value;
+});
+console.log(JSON.stringify(result));
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            env = {**os.environ, "PI_OFFLINE": "1", "PI_CODING_AGENT_DIR": directory, "HOME": directory, "USERPROFILE": directory}
+            pi = subprocess.run([shutil.which("node"), "--import", (upstream / "src/experimental/source-resolver.ts").as_uri(),
+                                 "--input-type=module", "-e", script], cwd=upstream, env=env,
+                                capture_output=True, input=json.dumps(cases).encode(), timeout=15)
+            self.assertEqual(pi.returncode, 0, pi.stderr.decode(errors="replace"))
+        self.assertEqual(json.loads(pi.stdout), [expected for _, _, expected in cases])
+
+        async def exercise():
+            for method, keys, expected in cases:
+                with self.subTest(method=method, keys=keys), create_pipe_input() as pipe, \
+                        create_app_session(input=pipe, output=DummyOutput()):
+                    fields = {"method": method, "title": method}
+                    if method == "editor":
+                        fields["prefill"] = "A"
+                    if method == "select":
+                        fields["options"] = ["first", "second", "third"]
+                    pipe.send_text("".join(keys))
+                    self.assertEqual(await asyncio.wait_for(terminal_dialog(fields), 3), expected)
+        asyncio.run(exercise())
+
+    def test_extension_dialog_wire_contract_and_cancellation(self):
+        with ExitStack() as stack:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            pi, corps = root / "dialogs.ts", root / "dialogs.py"
+            pi.write_text("""export default function (pi) {
+    pi.registerCommand("dialogs", { description: "Exercise dialogs", handler: async (_, ctx) => {
+        const ui = ctx.ui, values = [];
+        values.push(await ui.confirm("Approve", "Review", {timeout: 0}));
+        values.push(await ui.select("Choose", ["one", "two"]));
+        values.push(await ui.input("Blank"));
+        values.push(await ui.input("Input", "hint"));
+        values.push(await ui.editor("Edit", "old\\ntext"));
+        values.push(await ui.editor("Cancel"));
+        values.push(await ui.input("Timeout", undefined, {timeout: 80}));
+        const ctrl = new AbortController();
+        const pending = ui.select("Signal", ["one"], {signal: ctrl.signal});
+        setTimeout(() => ctrl.abort(), 150);
+        values.push(await pending);
+        values.push(await ui.confirm("Already cancelled", "", {signal: ctrl.signal}));
+        ui.notify(JSON.stringify(values));
+    }});
+}""", encoding="utf-8")
+            corps.write_text("""import json
+from threading import Event, Timer
+
+def setup(api):
+    def run(_):
+        ui = api.ui
+        values = [ui.confirm("Approve", "Review", timeout=0), ui.select("Choose", ["one", "two"]),
+                  ui.input("Blank"), ui.input("Input", "hint"), ui.editor("Edit", "old\\ntext"), ui.editor("Cancel"),
+                  ui.input("Timeout", timeout=80)]
+        signal = Event()
+        timer = Timer(0.15, signal.set)
+        timer.start()
+        try:
+            values.append(ui.select("Signal", ["one"], signal=signal))
+            values.append(ui.confirm("Already cancelled", "", signal=signal))
+        finally:
+            timer.cancel()
+        ui.notify(json.dumps(values))
+    api.register_command("dialogs", "Exercise dialogs", run)
+""", encoding="utf-8")
+            expected = [
+                ({"method": "confirm", "title": "Approve", "message": "Review", "timeout": 0}, {"confirmed": True}),
+                ({"method": "select", "title": "Choose", "options": ["one", "two"]}, {"value": "two"}),
+                ({"method": "input", "title": "Blank"}, {"value": ""}),
+                ({"method": "input", "title": "Input", "placeholder": "hint"}, {"value": "草稿"}),
+                ({"method": "editor", "title": "Edit", "prefill": "old\ntext"}, {"value": "new\ntext"}),
+                ({"method": "editor", "title": "Cancel"}, {"cancelled": True}),
+                ({"method": "input", "title": "Timeout", "timeout": 80}, None),
+                ({"method": "select", "title": "Signal", "options": ["one"]}, None)]
+            for client in self.clients(stack, root=root, extensions={"pi": pi, "corps": corps}):
+                client.send("prompt", message="/dialogs")
+                def next_ui():
+                    while True:
+                        event = client.next()
+                        if event["type"] == "extension_ui_request":
+                            return event
+                        if event["type"] == "response":
+                            self.assertTrue(event["success"], event)
+                ids = []
+                for fields, response in expected:
+                    request = next_ui()
+                    dialog_id = request.pop("id")
+                    self.assertTrue(dialog_id)
+                    self.assertNotIn(dialog_id, ids)
+                    self.assertEqual(request, {"type": "extension_ui_request", **fields})
+                    if ids:
+                        client.send("extension_ui_response", id=ids[-1], cancelled=True)
+                    ids.append(dialog_id)
+                    if response:
+                        client.send("extension_ui_response", id=dialog_id, **response)
+                result = next_ui()
+                self.assertEqual(set(result), {"type", "id", "method", "message"})
+                self.assertEqual(result["method"], "notify")
+                self.assertEqual(json.loads(result["message"]), [True, "two", "", "草稿", "new\ntext", None, None, None, False])
 
     def test_public_model_definitions_and_live_queue_state(self):
         with ExitStack() as stack:

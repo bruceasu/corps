@@ -13,7 +13,7 @@
 
 交互式 CLI 使用可流式接收原生工具的模型时，普通问题直接回答；需要工具时，模型收到匹配调用 ID 的结果。工具执行仍经过既有授权。同一用户回合内、参数相同的操作只尝试一次。OpenAI、DeepSeek、Groq、Ollama、Anthropic、Gemini 以及用户配置的兼容端点可以使用此入口。轮换模式使用下面的 Checklist 流程。
 
-- `Enter` 提交输入。工作期间可用 `Enter` 插话，`Alt+Enter` 或 `Ctrl+Q` 排队，`Alt+↑` 取回队列，`Esc` 停止后续调度。正在执行的工具会先结束。`Alt+J` 换行。
+- `Enter` 提交输入。工作期间可用 `Enter` 插话，`Alt+Enter` 或 `Ctrl+Q` 排队，`Alt+↑` 取回队列，`Esc` 停止后续调度。正在执行的工具会先结束。`Ctrl+J` 或 `Alt+J` 换行。
 - `/tree` 显示会话各分支，`/tree <序号>` 切换，`/fork <名称> <序号>` 从历史创建独立会话，`/clone <名称>` 复制活动分支。`/compact` 手动压缩，`CORPS_CONTEXT_WINDOW`、`CORPS_CONTEXT_RESERVE` 和 `CORPS_CONTEXT_KEEP` 设置估算窗口和保留量。原始记录可通过 `/tree` 查看。旧会话会在下次保存时写入新格式。
 - `/export <文件.html|文件.jsonl>` 导出活动分支，`/copy` 复制最后一条回答，`/tools` 切换结果预览长度。`@文件` 可加入文本或图片，含空格的路径用 `@"文件名"`。发送图片需要选用支持图片的模型。
 - `!命令` 将有界命令输出加入下一轮上下文，`!!命令` 仅在本地执行。`/login` 和 `/logout` 在当前进程设置或移除 API Key。
@@ -83,7 +83,9 @@ def setup(api):
 
 处理函数同步运行。多个 `tool_call` 按注册顺序处理，可以原地修改 `input`。处理函数报错会阻止本次调用。`tool_result` 可以返回 `{"content": [{"type": "text", "text": "..."}]}` 替换结果，后续处理函数、会话和模型收到替换后的文本。
 
-终端和 RPC 支持 `api.ui.confirm/select/input/editor/notify`。RPC 客户端在 `extension_ui_request` 中取得 `id`，通过相同 `id` 的 `extension_ui_response` 回复。超时、停止或断开连接会结束等待。Python SDK 用 `Agent(..., ui=display)` 提供界面回调；没有界面时，确认返回 `False`。SDK 的 `confirm` 回调仍负责原有的工具授权。
+终端和 RPC 支持 `api.ui.confirm/select/input/editor/notify`。终端用 ↑/↓ 或 j/k 选择，Enter 提交，Esc 或 Ctrl+C 取消。确认默认选中 No，可以输入 y 再按 Enter 同意。扩展编辑器可用 Ctrl+J 换行，Ctrl+G 调用已配置的外部编辑器。关闭扩展对话框后，主输入框恢复原有的草稿和游标。
+
+RPC 客户端用 `extension_ui_request.id` 回复对应的 `extension_ui_response`。未提供的 `placeholder`、`prefill` 和 `notifyType` 在请求中省略。提交空字符串会返回 `""`，取消会令输入、选择或编辑返回 `None`，确认返回 `False`。正整数 `timeout` 的单位是毫秒，0 表示持续等待。Python 扩展也可以向 `confirm`、`select`、`input` 传入 `signal=threading.Event()`，之后调用该事件的 `set()` 关闭对话框。SDK 用 `Agent(..., ui=display)` 提供界面回调。工具执行授权仍由 SDK 的 `confirm` 回调处理。
 
 RPC 的 `get_commands` 返回扩展命令、提示模板和 Skills，以及从文件加载的命令来源。将 `/名称 参数` 作为 `prompt` 的 `message` 即可使用。移植进度见 [FD-161](docs/features/FD-161/FD-161_CORPS_PI_OAUTH.md)。
 

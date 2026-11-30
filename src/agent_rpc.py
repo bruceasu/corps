@@ -4,6 +4,7 @@ import json
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from pathlib import Path
 from threading import Event, Lock
+from time import monotonic
 from uuid import uuid4
 
 from _runtime.bash_command import BashCommand
@@ -69,11 +70,13 @@ class RpcDialogs:
         self.closed = False
 
     def request(self, fields, turn):
-        dialog_id = uuid4().hex
+        dialog_id = str(uuid4())
+        fields = fields.copy()
+        signal = fields.pop("signal", None)
         reply = Future()
         try:
             with self.lock:
-                if self.closed or turn.stop.is_set():
+                if self.closed or turn.stop.is_set() or signal is not None and signal.is_set():
                     return None
                 if fields["method"] != "notify":
                     self.pending[dialog_id] = (fields, reply)
@@ -81,7 +84,20 @@ class RpcDialogs:
             if fields["method"] == "notify":
                 return None
             timeout = fields.get("timeout")
-            return reply.result(timeout=None if timeout is None else timeout / 1000)
+            seconds = timeout / 1000 if timeout else None
+            if signal is None:
+                return reply.result(timeout=seconds)
+            deadline = monotonic() + seconds if seconds is not None else None
+            while not signal.is_set():
+                wait = 0.05 if deadline is None else min(0.05, deadline - monotonic())
+                if wait <= 0:
+                    break
+                try:
+                    value = reply.result(timeout=wait)
+                    return None if signal.is_set() else value
+                except TimeoutError:
+                    continue
+            return None
         except TimeoutError:
             return None
         finally:

@@ -281,7 +281,7 @@ class PythonExtensionTest(unittest.TestCase):
         original = PromptSession.prompt_async
 
         async def record_prompt(prompt, message, **kwargs):
-            if isinstance(message, str) and message.startswith("Write file?"):
+            if (message() if callable(message) else message).startswith("Write file?"):
                 kwargs["pre_run"] = ready.set
             return await original(prompt, message, **kwargs)
 
@@ -309,3 +309,133 @@ class PythonExtensionTest(unittest.TestCase):
             asyncio.run(scenario(pipe, "/ask", "y"))
             asyncio.run(scenario(pipe, "run", "n"))
         self.assertEqual(results, [True, False])
+
+    def test_terminal_dialog_timeout_signal_and_legacy_choices(self):
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from terminal_agent import terminal_dialog
+
+        async def exercise():
+            for mode in ("dumb", "xterm"):
+                with self.subTest(mode=mode), patch.dict(os.environ, {"TERM": mode}), create_pipe_input() as pipe, \
+                        create_app_session(input=pipe, output=DummyOutput()):
+                    confirm = {"method": "confirm", "title": "Check", "message": "Proceed?"}
+                    for typed, expected in [("\r", False), ("y\r", True), ("\x1b[A\r", True), ("\x1b", None)]:
+                        pipe.send_text(typed)
+                        self.assertEqual(await terminal_dialog(confirm), expected)
+                    options = {"method": "select", "title": "Select", "options": ["first", "jump"]}
+                    for typed in ("2\r", "jump\r"):
+                        pipe.send_text(typed)
+                        self.assertEqual(await terminal_dialog(options), "jump")
+                    self.assertIsNone(await terminal_dialog({**options, "timeout": 60}))
+                    signal = threading.Event()
+                    asyncio.get_running_loop().call_later(0.15, signal.set)
+                    self.assertIsNone(await asyncio.wait_for(terminal_dialog({**options, "signal": signal}), 2))
+                    stopped = threading.Event()
+                    asyncio.get_running_loop().call_later(0.1, stopped.set)
+                    self.assertIsNone(await asyncio.wait_for(terminal_dialog(confirm, stopped=stopped.is_set), 2))
+                    pipe.send_text("next\r")
+                    self.assertEqual(await terminal_dialog({"method": "input", "title": "Again", "timeout": 0}), "next")
+        asyncio.run(asyncio.wait_for(exercise(), 10))
+
+    def test_cancelling_extension_input_restores_chat_draft(self):
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from chat import ChatCli
+        from terminal_agent import run_terminal
+
+        cli = ChatCli("openai", "fixture", self.root / "knowledge", session_manager=self.agent.session_manager)
+        cli.use_resources(self.resources)
+        cli.history = None
+        entered, draft_ready, dialog_ready, closed, submitted = [threading.Event() for _ in range(5)]
+        next_prompt = threading.Event()
+        prompts = 0
+        answers, turns = [], []
+        def turn(text, control, confirm):
+            turns.append(text)
+            if text == "go":
+                entered.set()
+                if not draft_ready.wait(3):
+                    raise RuntimeError("Chat draft did not reach the main buffer")
+                answers.append(self.resources.ui.input("Question"))
+                closed.set()
+            else:
+                submitted.set()
+        cli._complete_turn = turn
+        original = PromptSession.prompt_async
+        async def observe(prompt, message, **kwargs):
+            nonlocal prompts
+            if callable(message):
+                prompts += 1
+                if prompts >= 4:
+                    kwargs["pre_run"] = next_prompt.set
+                def edited(buffer):
+                    if buffer.text == "draft\nline" and buffer.cursor_position == len(buffer.text) - 2:
+                        draft_ready.set()
+                prompt.default_buffer.on_cursor_position_changed += edited
+            elif message.startswith("Question"):
+                kwargs["pre_run"] = dialog_ready.set
+            return await original(prompt, message, **kwargs)
+
+        async def exercise(pipe):
+            run = asyncio.create_task(run_terminal(cli))
+            try:
+                pipe.send_text("go\r")
+                self.assertTrue(await asyncio.to_thread(entered.wait, 3))
+                pipe.send_text("draft\nline\x1b[D\x1b[D")
+                self.assertTrue(await asyncio.to_thread(dialog_ready.wait, 3))
+                pipe.send_text("discard me\x1b")
+                self.assertTrue(await asyncio.to_thread(closed.wait, 3))
+                pipe.send_text("*\r")
+                self.assertTrue(await asyncio.to_thread(submitted.wait, 3))
+                self.assertEqual(turns, ["go", "draft\nli*ne"])
+                self.assertTrue(await asyncio.to_thread(next_prompt.wait, 3))
+                pipe.send_text("\x04")
+                await asyncio.wait_for(run, 3)
+            finally:
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+        with patch.dict(os.environ, {"TERM": "xterm"}), create_pipe_input() as pipe, \
+                create_app_session(input=pipe, output=DummyOutput()), patch.object(PromptSession, "prompt_async", observe):
+            asyncio.run(exercise(pipe))
+        self.assertEqual(turns, ["go", "draft\nli*ne"])
+        self.assertEqual(answers, [None])
+
+    def test_terminal_extension_editor_reads_back_external_changes_before_submit(self):
+        import shlex
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from terminal_agent import terminal_dialog
+
+        editor = self.root / "fixture editor.py"
+        editor.write_text("from pathlib import Path\nimport sys\np = Path(sys.argv[1])\n"
+                          "assert p.read_text(encoding='utf-8').rstrip('\\n') == 'original'\n"
+                          "p.write_text('revised\\nline', encoding='utf-8')\n", encoding="utf-8")
+        original = PromptSession.prompt_async
+        async def exercise(pipe):
+            updated = asyncio.Event()
+            async def watch(prompt, message, **kwargs):
+                def edited(buffer):
+                    if buffer.text == "revised\nline":
+                        updated.set()
+                prompt.default_buffer.on_text_changed += edited
+                return await original(prompt, message, **kwargs)
+            with patch.object(PromptSession, "prompt_async", watch):
+                pipe.send_text("\x07")
+                dialog = asyncio.create_task(terminal_dialog({"method": "editor", "title": "Edit", "prefill": "original"}))
+                try:
+                    await asyncio.wait_for(updated.wait(), 4)
+                    self.assertFalse(dialog.done())
+                    pipe.send_text("\r")
+                    self.assertEqual(await asyncio.wait_for(dialog, 3), "revised\nline")
+                finally:
+                    dialog.cancel()
+                    await asyncio.gather(dialog, return_exceptions=True)
+        with patch.dict(os.environ, {"TERM": "xterm", "VISUAL": shlex.join([sys.executable, str(editor)])}), \
+                create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+            asyncio.run(exercise(pipe))

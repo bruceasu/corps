@@ -382,10 +382,12 @@ class ChatCli(ChatCliCommandsMixin):
         if getattr(self, "_turn_control", None) is not None:
             return "Enter 插话 · Alt+Enter 排队 · Alt+↑ 取回 · Esc 停止"
         paste = "Alt+V" if os.name == "nt" else "Ctrl+V"
-        return f"Enter 发送 · Alt+J 换行 · {paste} 粘贴图片 · Alt+Q 退出"
+        return f"Enter 发送 · Ctrl+J 换行 · {paste} 粘贴图片 · Alt+Q 退出"
 
     def _build_prompt_key_bindings(self):
+        from terminal_agent import bind_editor_newlines, edit_in_external_editor
         key_bindings = KeyBindings()
+        bind_editor_newlines(key_bindings)
         resources = getattr(self, "resources", None)
         keys = resources.keys if resources is not None else lambda feature, *default: default
 
@@ -437,10 +439,7 @@ class ChatCli(ChatCliCommandsMixin):
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                     print(f"Clipboard: {error}")
 
-        @key_bindings.add("c-g")
-        def _(event):
-            """Ctrl+G opens in external editor."""
-            event.app.current_buffer.open_in_editor()
+        key_bindings.add("c-g")(edit_in_external_editor)
 
         @key_bindings.add("escape", "s")
         def _(event):

@@ -1,45 +1,159 @@
 """Keep terminal input live while one worker advances the conversation."""
 
 import asyncio
+from math import ceil
 
 from prompt_toolkit import PromptSession
-from prompt_toolkit.application import in_terminal, run_in_terminal
+from prompt_toolkit.application import run_in_terminal
+from prompt_toolkit.document import Document
+from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.patch_stdout import patch_stdout
+from prompt_toolkit.utils import is_dumb_terminal
 
 from _runtime.turn_control import TurnControl
 from extension_ui import use_extension_ui
 
 
-async def terminal_dialog(fields):
+def _dialog_choices(keys, options, confirm):
+    selected = 1 if confirm else 0
+
+    def highlighted(text):
+        index = selected
+        if text and all(key in "jk" for key in text):
+            for key in text:
+                index = min(len(options) - 1, index + 1) if key == "j" else max(0, index - 1)
+        return index
+
+    @keys.add("up")
+    @keys.add("down")
+    def move(event):
+        nonlocal selected
+        index = highlighted(event.current_buffer.text)
+        step = 1 if event.key_sequence[-1].key == "down" else -1
+        selected = max(0, min(len(options) - 1, index + step))
+        event.current_buffer.text = ""
+
+    def choose(text):
+        typed = text.strip()
+        if confirm and typed.casefold() in ("y", "yes", "n", "no"):
+            value = typed.casefold() in ("y", "yes")
+        elif not confirm and typed.isascii() and typed.isdigit() and len(typed) <= 8 and 1 <= int(typed) <= len(options):
+            value = options[int(typed) - 1]
+        elif not confirm and text in options:
+            value = text
+        elif not typed or all(key in "jk" for key in typed):
+            value = options[highlighted(typed)]
+            if confirm:
+                value = value == "Yes"
+        else:
+            value = False if confirm else None
+        return value
+
+    def menu(text):
+        index = highlighted(text)
+        first = max(0, min(index - 3, len(options) - 7))
+        return "\n".join(f"{'>' if i == index else ' '} {i + 1}. {options[i]}" for i in range(first, min(first + 7, len(options))))
+
+    return menu, choose
+
+
+def bind_editor_newlines(keys):
+    @keys.add("c-j")
+    @keys.add("escape", "[", "1", "3", ";", "2", "u")
+    @keys.add("escape", "[", "1", "3", ";", "2", "~")
+    def newline(event):
+        event.current_buffer.insert_text("\n")
+
+
+async def edit_in_external_editor(event):
+    buffer = event.current_buffer
+    await buffer.open_in_editor()
+    document = buffer.document
+    def normalize(text):
+        return text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    text = normalize(document.text)
+    if text != document.text:
+        buffer.document = Document(text, len(normalize(document.text_before_cursor)))
+
+
+async def _read_until_cancelled(read, cancelled):
+    task = asyncio.create_task(read)
+    try:
+        while not cancelled():
+            done, _ = await asyncio.wait([task], timeout=0.05)
+            if done:
+                return None if cancelled() else task.result()
+        return None
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def terminal_dialog(fields, *, stopped=None):
     method = fields["method"]
     if method == "notify":
         print(fields["message"], flush=True)
         return
-    title = fields["title"]
-    if method == "confirm":
-        label = f"{title}\n{fields['message']} [y/N] "
-    elif method == "select":
-        options = "\n".join(f"{i}. {item}" for i, item in enumerate(fields["options"], start=1))
-        label = f"{title}\n{options}\n> "
+    signal = fields.get("signal")
+    def cancelled():
+        return (signal is not None and signal.is_set()) or (stopped is not None and stopped())
+
+    if cancelled():
+        return None
+    keys = KeyBindings()
+
+    @keys.add("escape")
+    @keys.add("c-c")
+    def cancel(event):
+        event.app.exit(result=None)
+
+    label = fields["title"]
+    choose = None
+    if method in ("select", "confirm"):
+        confirm = method == "confirm"
+        if confirm:
+            label += "\n" + fields["message"]
+        options = ["Yes", "No"] if confirm else fields["options"]
+        menu, choose = _dialog_choices(keys, options, confirm)
+        if confirm:
+            label += " [y/N]"
+        title = label
+        if is_dumb_terminal():
+            label = title + "\n" + "\n".join(f"{i}. {item}" for i, item in enumerate(options, 1)) + "\n> "
+        else:
+            def choice_prompt():
+                return title + "\n" + menu(prompt.default_buffer.text) + "\n↑/↓ select · Enter accept · Esc cancel\n> "
+            label = choice_prompt
     else:
-        label = title + (" (Esc, Enter to submit)" if method == "editor" else "") + "\n> "
-    prompt = PromptSession(multiline=method == "editor")
+        @keys.add("enter")
+        def submit(event):
+            event.app.exit(result=event.current_buffer.text)
+
+        if method == "editor":
+            bind_editor_newlines(keys)
+            @keys.add("escape", "enter")
+            def newline(event):
+                event.current_buffer.insert_text("\n")
+
+            keys.add("c-g")(edit_in_external_editor)
+            label += "\nCtrl+J newline · Enter submit · Esc cancel"
+        label += "\n> "
+    timeout = fields.get("timeout")
+    deadline = asyncio.get_running_loop().time() + timeout / 1000 if timeout else None
+    def remaining():
+        return f"{max(0, ceil(deadline - asyncio.get_running_loop().time()))}s"
+    prompt = PromptSession(multiline=method == "editor", key_bindings=keys,
+                           rprompt=remaining if timeout else None, refresh_interval=0.25 if timeout else 0)
+    prompt.app.timeoutlen = 0.15
     try:
         read = prompt.prompt_async(label, default=fields.get("prefill", ""),
                                    placeholder=fields.get("placeholder", ""))
-        timeout = fields.get("timeout")
-        value = await asyncio.wait_for(read, None if timeout is None else timeout / 1000)
+        if signal is not None or stopped is not None:
+            read = _read_until_cancelled(read, cancelled)
+        value = await asyncio.wait_for(read, timeout / 1000 if timeout else None)
+        return choose(value) if choose and value is not None else value
     except (EOFError, KeyboardInterrupt, asyncio.TimeoutError):
         return None
-    if method == "confirm":
-        return value.strip().casefold() in ("y", "yes")
-    if method == "select":
-        options = fields["options"]
-        choice = value.strip()
-        if choice.isascii() and choice.isdigit() and len(choice) <= 8 and 1 <= int(choice) <= len(options):
-            return options[int(choice) - 1]
-        return value if value in options else None
-    return value
 
 
 async def run_terminal(cli):
@@ -49,20 +163,41 @@ async def run_terminal(cli):
     worker = None
     control = None
     dialog = None
+    dialog_lock = asyncio.Lock()
+    resume_draft = None
+    reader_draft = ""
+    reading_chat = False
     closing = False
 
-    async def show_dialog(fields):
-        nonlocal dialog
-        if closing or (control is not None and control.stop.is_set()):
-            return None
-        dialog = asyncio.current_task()
+    async def read_chat(draft):
+        nonlocal reading_chat
+        reading_chat = True
         try:
-            async with in_terminal():
-                return await terminal_dialog(fields)
-        except asyncio.CancelledError:
-            return None
+            return await prompt.prompt_async(cli._build_prompt_label, default=draft)
         finally:
-            dialog = None
+            reading_chat = False
+
+    async def show_dialog(fields):
+        nonlocal dialog, resume_draft
+        async with dialog_lock:
+            if closing or (control is not None and control.stop.is_set()):
+                return None
+            if fields["method"] == "notify":
+                print(fields["message"], flush=True)
+                return None
+            dialog = asyncio.current_task()
+            try:
+                if reader is not None and not reader.done():
+                    # A suspended prompt can still flush pending Escape keys on Windows.
+                    # Finish its input task before giving the same keyboard to the dialog.
+                    resume_draft = prompt.default_buffer.document if reading_chat else reader_draft
+                    reader.cancel()
+                    await asyncio.gather(reader, return_exceptions=True)
+                return await terminal_dialog(fields, stopped=control.stop.is_set if control else None)
+            except asyncio.CancelledError:
+                return None
+            finally:
+                dialog = None
 
     def display(fields):
         return asyncio.run_coroutine_threadsafe(show_dialog(fields), loop).result()
@@ -86,11 +221,20 @@ async def run_terminal(cli):
         try:
             while True:
                 if reader is None:
-                    draft, cli._next_draft = cli._next_draft, ""
-                    reader = asyncio.create_task(prompt.prompt_async(cli._build_prompt_label, default=draft))
+                    if dialog is not None:
+                        await asyncio.wait({dialog})
+                        continue
+                    if resume_draft is not None:
+                        reader_draft, resume_draft = resume_draft, None
+                    else:
+                        reader_draft, cli._next_draft = cli._next_draft, ""
+                    reader = asyncio.create_task(read_chat(reader_draft))
                 pending = {reader} if worker is None else {reader, worker}
                 done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
                 if reader in done:
+                    if reader.cancelled():
+                        reader = None
+                        continue
                     try:
                         text = reader.result().strip()
                     except EOFError:
