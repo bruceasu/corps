@@ -1,7 +1,7 @@
 # FD-161: corps 补齐 pi 的 OAuth、包生态与协议兼容
 
 **Status:** In Progress
-**Revision:** 4
+**Revision:** 5
 **Priority:** Medium
 **Evidence policy:** Markdown
 **Review policy:** Independent
@@ -24,6 +24,9 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 - %% NEEDS_INPUT: 真实 OAuth 和模型协议验收依赖目标服务的测试账号和调用授权。先完成不依赖真实凭据的协议与本地实现。
 
 ## 当前进度
+
+- 1.3 新增 `export-pi`，输出可由 Pi 直接读取的 v3 JSONL。移植了非活动分支的 RPC 派生、用户与可核实的助手消息时间戳、历史会话 ID、v1 压缩索引以及 v3 不保留旧消息的压缩边界。导出保留树结构，历史系统说明与工具回执作为资料。未记录实测用量的本地回复保留文本。
+- 使用本机 Pi 1.0.2 源码临时副本，按其 npm 锁文件及固定 SHA-256 的目录数据启动真实 Pi CLI。设置 `CORPS_PI_CHECKOUT` 后执行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_oauth_cli test_native_agent_loop test_pi_runtime test_python_extensions`，39 项通过。相同的 Python 客户端对照两个真实 RPC 进程：文本与树、游标、非活动分支派生、克隆及取消；普通文本串流和中途取消的主要事件顺序由回环 SSE 样例验证。没有供应商登录或真实推理。完整事件载荷、多工具回合与跨平台终端仍在 1.3、1.4 范围内。
 
 - 1.1 已实现个人范围内的本地 Python 包安装、查看版本与导出项、更新、停用、启用和移除。保留原有目录链接；有版本清单的包使用独立副本。先验证候选版本，再在文件锁内核对并替换登记记录。`/reload` 构建候选资源成功后才交接现有资源。
 - `.venv/Scripts/python.exe -B -m unittest test_resource_packages test_python_extensions test_pi_runtime` 在隔离目录通过 29 项。实际 CLI 完成 1.0 安装、2.0 更新、3.0 注册失败、重启仍执行 2.0，以及停用、重新启用和移除。额外覆盖旧登记格式、名称冲突、无效主题与键位、更新竞争、链接文件和运行中重新加载失败。安装验收只验证资源加载及样例命令，不会运行第三方工具的实际业务操作。

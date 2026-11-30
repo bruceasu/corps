@@ -3,11 +3,13 @@
 from pathlib import Path
 from contextlib import nullcontext
 from copy import deepcopy
+from time import time_ns
 from threading import Lock
 from uuid import uuid4
 
 from _runtime.context import compact
 from _runtime.turn_control import TurnControl
+from _runtime.pi_session import pi_entry
 from extension_ui import use_extension_ui
 from knowledge import ProblemKnowledgeStore
 from orchestrator import DPEFOrchestrator
@@ -82,15 +84,23 @@ class Agent:
                 row = self.session.add_message("user", text)
                 self.save()
                 self.emit({"type": "turn_start"})
-                self.emit({"type": "message_end", "message": row.to_dict()})
+                user_message = pi_entry(row)["message"]
+                self.emit({"type": "message_start", "message": user_message})
+                self.emit({"type": "message_end", "message": user_message})
+                self.emit({"type": "message_start", "message": {"role": "assistant", "content": [],
+                           "provider": self.provider, "model": self.model, "stopReason": "pending",
+                           "timestamp": time_ns() // 1_000_000}})
                 answer = self.orchestrator.run_task(self.session, self.provider, self.model,
                     observer=self, confirm_func=self.confirm, checkpoint=self.save, control=self.control,
                     on_delta=self._on_delta)
                 row = self.session.add_message("assistant", answer)
                 self.save()
-                self.emit({"type": "message_end", "message": row.to_dict()})
-                self.emit({"type": "turn_end", "message": row.to_dict()})
-                self.emit({"type": "agent_end", "messages": [row.to_dict()], "willRetry": False})
+                message = row.to_dict()
+                if self.control.stop.is_set():
+                    message["stopReason"] = "aborted"
+                self.emit({"type": "message_end", "message": message})
+                self.emit({"type": "turn_end", "message": message})
+                self.emit({"type": "agent_end", "messages": [user_message, message], "willRetry": False})
                 text = self.control.take_next()
             return answer
         except Exception:

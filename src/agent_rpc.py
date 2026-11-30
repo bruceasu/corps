@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from _runtime.llm_runtime import get_rotator
 from _runtime.model_catalog import list_models
+from _runtime.pi_session import pi_entry
 from _runtime.turn_control import TurnControl
 from extension_ui import use_extension_ui
 from session import ChatSession
@@ -18,10 +19,11 @@ THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def session_entry(row):
-    data = row.to_dict()
-    entry = {"type": "message", "id": row.id, "parentId": row.parent, "timestamp": row.timestamp, "message": data}
-    if row.role == "compaction":
-        entry.update(type="compaction", summary=row.content, firstKeptEntryId=row.first_kept)
+    entry = pi_entry(row)
+    if entry["type"] in ("custom", "custom_message") and row.role != "note":
+        # Corps histories also contain tool receipts whose raw provider arguments were never saved.
+        return {"type": "message", "id": row.id, "parentId": row.parent,
+                "timestamp": row.timestamp, "message": row.to_dict()}
     return entry
 
 
@@ -114,7 +116,7 @@ def _serve_commands(agent, source, send, dialogs, executor):
 
     def state():
         return {"model": {"provider": agent.provider, "id": agent.model}, "isStreaming": running(),
-                "sessionId": agent.session.name, "sessionName": agent.session.name,
+                "sessionId": agent.session.session_id, "sessionName": agent.session.name,
                 "sessionFile": str(agent.session_manager.get_session_path(agent.session.name)) if agent.persist else None}
 
     def execute(text, turn):
@@ -175,7 +177,12 @@ def _serve_commands(agent, source, send, dialogs, executor):
             elif active:
                 raise ValueError("Wait for agent_settled before using this command")
             elif command == "get_messages":
-                response["data"] = {"messages": [row.to_dict() for row in agent.session.messages]}
+                messages = []
+                for row in agent.session.messages:
+                    if row.role != "note":
+                        entry = session_entry(row)
+                        messages.append(entry["message"] if "message" in entry else row.to_dict())
+                response["data"] = {"messages": messages}
             elif command == "get_entries":
                 entries = list(agent.session.entries.values())
                 cursor = request.get("since")
@@ -194,7 +201,7 @@ def _serve_commands(agent, source, send, dialogs, executor):
                 response["data"] = {"tree": roots, "leafId": agent.session.head}
             elif command == "get_fork_messages":
                 response["data"] = {"messages": [{"entryId": row.id, "text": row.content}
-                                                  for row in agent.session.messages if row.role == "user"]}
+                                                  for row in agent.session.entries.values() if row.role == "user"]}
             elif command in {"clone", "fork"}:
                 previous = agent.session
                 head = previous.head
@@ -202,18 +209,22 @@ def _serve_commands(agent, source, send, dialogs, executor):
                 try:
                     if command == "fork":
                         entry_id = request.get("entryId")
-                        row = next((row for row in previous.messages if row.id == entry_id and row.role == "user"), None)
-                        if row is None:
-                            raise ValueError("Choose a user message from the active branch")
+                        row = previous.entries.get(entry_id)
+                        if row is None or row.role != "user":
+                            raise ValueError("Choose a user message from the session tree")
                         text = row.content
                         previous.switch(row.parent)
+                    elif head is None:
+                        raise ValueError("Cannot clone session: no current entry selected")
                     successor = previous.clone("session-" + uuid4().hex[:12])
                 finally:
                     previous.switch(head)
                 if agent.persist:
                     agent.session_manager.save_session(successor, overwrite=False)
                 agent.session = successor
-                response["data"] = {"text": text, "cancelled": False}
+                response["data"] = {"cancelled": False}
+                if command == "fork":
+                    response["data"]["text"] = text
             elif command == "get_last_assistant_text":
                 response["data"] = {"text": next((row.content for row in reversed(agent.session.messages)
                                                 if row.role == "assistant" and not row.tool_calls), None)}

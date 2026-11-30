@@ -143,6 +143,10 @@ def main():
     pi_import.add_argument("file")
     pi_import.add_argument("--name", default=argparse.SUPPRESS)
     pi_import.add_argument("--session-dir", default=argparse.SUPPRESS)
+    pi_export = subparsers.add_parser("export-pi", help="Export a saved session tree as Pi v3 JSONL")
+    pi_export.add_argument("session_name")
+    pi_export.add_argument("file")
+    pi_export.add_argument("--session-dir", default=argparse.SUPPRESS)
 
     # Knowledge mode
     subparsers.add_parser("knowledge", help="Manage knowledge base")
@@ -206,6 +210,17 @@ def main():
         manager = SessionManager(Path(args.session_dir).expanduser() if args.session_dir else None)
         restored = import_pi_session(source, args.name or "pi-" + source.stem)
         print(manager.save_session(restored, overwrite=False))
+        return
+    if args.mode == "export-pi":
+        from _runtime.pi_session import export_pi_session
+        from session import SessionManager
+        manager = SessionManager(Path(args.session_dir).expanduser() if args.session_dir else None)
+        path = Path(args.file).expanduser()
+        try:
+            export_pi_session(manager.load_session(args.session_name), path)
+        except (OSError, ValueError) as error:
+            pi_export.exit(1, f"Session export failed: {error}\n")
+        print(path)
         return
 
     if not args.no_mcp:

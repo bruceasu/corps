@@ -21,6 +21,7 @@ class ChatMessage:
     parent: Optional[str] = None
     first_kept: Optional[str] = None
     images: List[Dict[str, str]] = field(default_factory=list)
+    pi_fields: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self):
         data = {
@@ -38,6 +39,8 @@ class ChatMessage:
             data["first_kept"] = self.first_kept
         if self.images:
             data["images"] = self.images
+        if self.pi_fields:
+            data["pi_fields"] = self.pi_fields
         return data
 
     @classmethod
@@ -52,11 +55,13 @@ class ChatMessage:
             parent=data.get("parent"),
             first_kept=data.get("first_kept"),
             images=data.get("images", []),
+            pi_fields=data.get("pi_fields", {}),
         )
 
 class ChatSession:
     def __init__(self, name: str):
         self.name = name
+        self.session_id = name
         self.cwd = str(Path.cwd().resolve())
         self.entries: Dict[str, ChatMessage] = {}
         self.head: Optional[str] = None
@@ -112,6 +117,7 @@ class ChatSession:
     def to_dict(self):
         return {
             "name": self.name,
+            "session_id": self.session_id,
             "cwd": self.cwd,
             "head": self.head,
             "entries": [msg.to_dict() for msg in self.entries.values()],
@@ -120,6 +126,8 @@ class ChatSession:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]):
         session = cls(name=data["name"])
+        if isinstance(data.get("session_id"), str) and data["session_id"]:
+            session.session_id = data["session_id"]
         session.cwd = data.get("cwd")
         if "entries" not in data:
             for raw in data.get("messages", []):
@@ -132,7 +140,7 @@ class ChatSession:
             row = ChatMessage.from_dict(raw)
             if row.id in session.entries or row.parent is not None and row.parent not in session.entries:
                 raise ValueError("Invalid session tree")
-            if row.role == "compaction":
+            if row.role == "compaction" and row.first_kept != row.id:
                 cursor = row.parent
                 while cursor is not None and cursor != row.first_kept:
                     cursor = session.entries[cursor].parent
