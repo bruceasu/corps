@@ -57,13 +57,21 @@ class LlmMessage:
     tool_call_id: Optional[str] = None
     images: tuple[Dict[str, str], ...] = ()
     reasoning: Optional[str] = None
+    blocks: tuple[Dict[str, str], ...] = ()
+
+    def content_parts(self):
+        if self.blocks:
+            return self.blocks
+        parts = [{"type": "text", "text": self.content}] if self.content else []
+        parts.extend({"type": "image", "mimeType": image["mime"], "data": image["data"]} for image in self.images)
+        return parts
 
     def wire(self) -> Dict[str, Any]:
         message = {"role": self.role, "content": self.content}
-        if self.role == "user" and self.images:
-            message["content"] = [{"type": "text", "text": self.content}, *(
-                {"type": "image_url", "image_url": {"url": f"data:{item['mime']};base64,{item['data']}"}}
-                for item in self.images)]
+        if self.role == "user" and (self.images or self.blocks):
+            message["content"] = [part if part["type"] == "text" else
+                {"type": "image_url", "image_url": {"url": f"data:{part['mimeType']};base64,{part['data']}"}}
+                for part in self.content_parts()]
         if self.tool_calls:
             message["tool_calls"] = [{"id": call.id, "type": "function",
                 "function": {"name": call.name, "arguments": call.arguments}} for call in self.tool_calls]

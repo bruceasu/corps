@@ -1,40 +1,28 @@
 """JSONL automation transport for the Python Agent."""
 
-import base64
 import json
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
+from _runtime.bash_command import BashCommand
 from _runtime.llm_runtime import get_rotator, supports_native_tools
 from _runtime.model_catalog import THINKING_LEVELS, effective_thinking, model_declaration, rpc_models, thinking_efforts
-from _runtime.pi_session import pi_entry
+from _runtime.pi_session import MAX_IMAGE_BYTES, MAX_IMAGE_RECORD, image_attachment, pi_entry
 from _runtime.turn_control import TurnControl
 from extension_ui import use_extension_ui
 from session import ChatSession
 
 
 MAX_RECORD = 1024 * 1024
-MAX_IMAGE_BYTES = 2 * 1024 * 1024
-MAX_IMAGE_RECORD = MAX_RECORD + 4 * ((MAX_IMAGE_BYTES + 2) // 3 * 4)
 
 
 def prompt_images(request, agent):
     parts = request.get("images", [])
     if not isinstance(parts, list) or len(parts) > 4:
         raise ValueError("Provide up to four image blocks")
-    images = []
-    for part in parts:
-        if not isinstance(part, dict) or part.get("type") != "image" or part.get("mimeType") not in (
-                "image/png", "image/jpeg", "image/gif", "image/webp"):
-            raise ValueError("Expected a PNG, JPEG, GIF or WebP image block")
-        data = part.get("data")
-        if not isinstance(data, str) or not data or len(data) > (MAX_IMAGE_BYTES + 2) // 3 * 4:
-            raise ValueError("Image data must be base64 and at most 2 MiB decoded")
-        if len(base64.b64decode(data, validate=True)) > MAX_IMAGE_BYTES:
-            raise ValueError("Image exceeds 2 MiB")
-        images.append({"mime": part["mimeType"], "data": data})
+    images = [image_attachment(part) for part in parts]
     if images:
         inputs = model_declaration(agent.provider, agent.model).get("input")
         if not supports_native_tools(agent.provider, agent.model) or (inputs is not None and "image" not in inputs):
@@ -43,7 +31,7 @@ def prompt_images(request, agent):
 
 
 def session_entry(row):
-    entry = pi_entry(row)
+    entry = pi_entry(row, rpc=True)
     if entry["type"] in ("custom", "custom_message") and row.role != "note":
         # Corps histories also contain tool receipts whose raw provider arguments were never saved.
         return {"type": "message", "id": row.id, "parentId": row.parent,
@@ -124,17 +112,20 @@ class RpcDialogs:
 
 def serve(agent, source, send):
     dialogs = RpcDialogs(send)
-    with ThreadPoolExecutor(max_workers=1) as executor:
+    with ThreadPoolExecutor(max_workers=1) as executor, ThreadPoolExecutor(max_workers=4) as shells:
         try:
-            _serve_commands(agent, source, send, dialogs, executor)
+            _serve_commands(agent, source, send, dialogs, executor, shells)
         finally:
             dialogs.cancel(close=True)
 
 
-def _serve_commands(agent, source, send, dialogs, executor):
+def _serve_commands(agent, source, send, dialogs, executor, shells):
     worker = None
     control = None
     selected_models = [{"provider": agent.provider, "id": agent.model}]
+    state_lock = Lock()
+    bash_commands = set()
+    pending_bash = []
 
     def running():
         return worker is not None and not worker.done() and not control.closed.is_set()
@@ -166,14 +157,60 @@ def _serve_commands(agent, source, send, dialogs, executor):
                         ("thinking_level_change", {"thinkingLevel": level}))
         agent.provider, agent.model, agent.reasoning = provider, model, level
 
+    def save_bash(session, message, result):
+        head = session.head
+        row = session.add_message("shell", result["output"])
+        row.pi_fields["bash"] = {**message, **{k: v for k, v in result.items() if k != "output"}}
+        try:
+            if agent.persist:
+                agent.session_manager.save_session(session)
+        except Exception:
+            del session.entries[row.id]
+            session.head = head
+            raise
+
+    def flush_bash():
+        # A tool call and its receipts must remain adjacent while the model turn is running.
+        while pending_bash:
+            session, message, result, response = pending_bash.pop(0)
+            try:
+                save_bash(session, message, result)
+            except (OSError, ValueError, RuntimeError) as error:
+                send({"type": "agent_error", "error": f"Saving bash history failed: {error}", "id": response.get("id")})
+
+    def run_bash(job, session, message, settings, response):
+        def update(delta):
+            event = {"type": "bash_execution_update", "delta": delta}
+            if "id" in response:
+                event["id"] = response["id"]
+            send(event)
+
+        try:
+            result = job.run(message["command"], session.cwd or Path.cwd(), settings, update)
+            with state_lock:
+                if session is agent.session and running():
+                    pending_bash.append((session, message, result, response))
+                else:
+                    save_bash(session, message, result)
+            send({**response, "data": result})
+        except Exception as error:
+            send({**response, "success": False, "error": str(error)})
+        finally:
+            with state_lock:
+                bash_commands.discard(job)
+
     def execute(text, turn, images):
         try:
             with use_extension_ui(lambda fields: dialogs.request(fields, turn)):
                 agent.prompt(text, control=turn, **({"images": images} if images else {}))
         except Exception:
             return
+        finally:
+            with state_lock:
+                flush_bash()
 
-    while line := source.readline(MAX_IMAGE_RECORD + 1):
+    def handle(line):
+        nonlocal control, worker
         request_id = None
         command = "parse"
         try:
@@ -194,11 +231,32 @@ def _serve_commands(agent, source, send, dialogs, executor):
                 raise ValueError("JSONL record is too large")
             if command == "extension_ui_response":
                 dialogs.respond(request_id, request)
-                continue
+                return
             response = {"type": "response", "command": command, "success": True}
             if request_id is not None:
                 response["id"] = request_id
             active = running()
+            if not active:
+                flush_bash()
+            if command == "bash":
+                script = request.get("command")
+                if not isinstance(script, str) or not script.strip() or "\x00" in script:
+                    raise ValueError("Provide a Bash command")
+                message = {"command": script}
+                if "excludeFromContext" in request:
+                    if type(request["excludeFromContext"]) is not bool:
+                        raise ValueError("excludeFromContext must be a boolean")
+                    message["excludeFromContext"] = request["excludeFromContext"]
+                job = BashCommand()
+                bash_commands.add(job)
+                settings = getattr(agent.orchestrator.resources, "settings", {})
+                shells.submit(run_bash, job, agent.session, message, settings, response)
+                return
+            if command == "abort_bash":
+                for job in bash_commands:
+                    job.abort()
+                send(response)
+                return
             if command == "prompt" and not active:
                 text = request.get("message")
                 if not isinstance(text, str) or not (text.strip() or images):
@@ -206,7 +264,7 @@ def _serve_commands(agent, source, send, dialogs, executor):
                 control = agent.new_control() if hasattr(agent, "new_control") else TurnControl()
                 send({**response, "data": {"disposition": "started"}})
                 worker = executor.submit(execute, text, control, images)
-                continue
+                return
             if command in {"prompt", "steer", "follow_up"}:
                 text = request.get("message")
                 followup = command == "follow_up" or request.get("streamingBehavior") == "followUp"
@@ -384,6 +442,14 @@ def _serve_commands(agent, source, send, dialogs, executor):
             if request_id is not None:
                 response["id"] = request_id
             send(response)
-    if control is not None:
-        control.auto_retry = False
-        control.abort_retry()
+    try:
+        while line := source.readline(MAX_IMAGE_RECORD + 1):
+            with state_lock:
+                handle(line)
+    finally:
+        with state_lock:
+            for job in bash_commands:
+                job.abort()
+            if control is not None:
+                control.auto_retry = False
+                control.abort_retry()

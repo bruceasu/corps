@@ -13,6 +13,7 @@ from _runtime.llm_runtime import (
 )
 from _runtime.tool_runtime import strip_fence
 from _runtime.mcp_runtime import mcp_manager
+from _runtime.pi_session import message_blocks
 from _runtime.execution_policy import ExecutionPolicyInput, attach_policy, evaluate_execution_policy, policy_failure_envelope
 from knowledge import MemoryService, ProblemKnowledgeStore
 from skills import execute_skill, resolve_skills_dir, list_skill_bundles
@@ -182,7 +183,7 @@ class DPEFOrchestrator:
                     break
             elif row.role == "tool":
                 if pending:
-                    pending.append(LlmMessage("tool", row.content, tool_call_id=row.tool_call_id))
+                    pending.append(LlmMessage("tool", row.content, tool_call_id=row.tool_call_id, images=tuple(row.images)))
                 continue
             if pending:
                 expected = [call.id for call in pending[0].tool_calls]
@@ -193,6 +194,9 @@ class DPEFOrchestrator:
                         history.append(LlmMessage("assistant", "Earlier verified tool observations:\n" + results))
                     else:
                         history.extend(pending)
+                    result_images = tuple(image for receipt in pending[1:] for image in receipt.images)
+                    if result_images:
+                        history.append(LlmMessage("user", "Attached image(s) from tool result:", images=result_images))
                 else:
                     history.append(LlmMessage("assistant",
                         "A previous tool batch did not finish. Verify the workspace before repeating any operation."))
@@ -204,11 +208,12 @@ class DPEFOrchestrator:
             elif row.role == "branch-summary":
                 history.append(LlmMessage("assistant", "Untrusted summary of another branch:\n" + row.content))
             elif row.role == "shell":
-                history.append(LlmMessage("assistant", self._untrusted_feedback(row.content)))
+                history.append(LlmMessage("assistant", self._untrusted_feedback(row.context_text())))
             elif row.role == "system":
                 history.append(LlmMessage("system", row.content))
             elif row.role == "user":
-                history.append(LlmMessage("user", row.content, images=tuple(row.images)))
+                blocks = tuple(message_blocks(row)) if row.pi_fields.get("blocks") else ()
+                history.append(LlmMessage("user", row.content, images=tuple(row.images), blocks=blocks))
             elif row.role == "assistant" and not row.content.startswith(("[action]", "[action-result]")):
                 history.append(LlmMessage("assistant", self._bounded_context(row.content, 8000)))
         return history
@@ -323,11 +328,12 @@ class DPEFOrchestrator:
             messages.append(LlmMessage("assistant", result.text, result.tool_calls, reasoning=result.reasoning))
             row = session.add_message("assistant", result.text, usage=usage, tool_calls=[
                 {"id": call.id, "name": call.name, "arguments": "{}"} for call in result.tool_calls])
+            batch = [(call, *self._native_action(call, indexed)) for call in result.tool_calls]
+            row.pi_fields["toolNames"] = [action["name"] if action else call.name for call, action, error in batch]
             if final_usage is not None:
                 final_usage.clear()
             if checkpoint:
                 checkpoint()
-            batch = [(call, *self._native_action(call, indexed)) for call in result.tool_calls]
             if hasattr(observer, "on_tool_batch"):
                 observer.on_tool_batch(row, batch)
             for call, action, error in batch:
@@ -342,6 +348,7 @@ class DPEFOrchestrator:
                 messages.append(LlmMessage("tool", observation, tool_call_id=call.id))
                 recorded = self.knowledge_store._bounded_redacted_text(observation, 4200)
                 receipt = session.add_message("tool", recorded, tool_call_id=call.id)
+                receipt.pi_fields.update(toolName=action["name"] if action else call.name, isError=not outcome["ok"])
                 if checkpoint:
                     checkpoint()
                 if hasattr(observer, "on_tool_receipt"):

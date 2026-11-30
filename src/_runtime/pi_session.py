@@ -1,5 +1,6 @@
-"""Exchange local text history and branch structure with Pi v1–v3."""
+"""Exchange conversation history and branch structure with Pi v1–v3."""
 
+import base64
 import json
 import math
 import os
@@ -13,6 +14,8 @@ from session import ChatSession
 
 MAX_FILE = 64 * 1024 * 1024
 MAX_LINE = 1024 * 1024
+MAX_IMAGE_BYTES = 2 * 1024 * 1024
+MAX_IMAGE_RECORD = MAX_LINE + 4 * ((MAX_IMAGE_BYTES + 2) // 3 * 4)
 SETTING_FIELDS = {"thinking_level_change": ("thinkingLevel",), "model_change": ("provider", "modelId"),
                   "session_info": ("name",)}
 
@@ -27,22 +30,58 @@ def message_timestamp(row):
     return int(stamp.timestamp() * 1000)
 
 
-def pi_entry(row):
+def image_attachment(part):
+    if not isinstance(part, dict) or part.get("type") != "image" or part.get("mimeType") not in (
+            "image/png", "image/jpeg", "image/gif", "image/webp"):
+        raise ValueError("Expected a PNG, JPEG, GIF or WebP image block")
+    data = part.get("data")
+    if not isinstance(data, str) or not data or len(data) > (MAX_IMAGE_BYTES + 2) // 3 * 4:
+        raise ValueError("Image data must be base64 and at most 2 MiB decoded")
+    if len(base64.b64decode(data, validate=True)) > MAX_IMAGE_BYTES:
+        raise ValueError("Image exceeds 2 MiB")
+    return {"mime": part["mimeType"], "data": data}
+
+
+def message_blocks(row):
+    parts = row.pi_fields.get("textParts")
+    if not isinstance(parts, list) or not all(isinstance(p, str) for p in parts) or "\n".join(parts) != row.content:
+        parts = [row.content] if row.content else []
+    groups = {
+        "text": [{"type": "text", "text": t} for t in parts],
+        "image": [{"type": "image", "mimeType": i["mime"], "data": i["data"]} for i in row.images],
+        "toolCall": [{"type": "toolCall", "id": c["id"], "name": c["name"], "arguments": {}} for c in row.tool_calls],
+    }
+    order = row.pi_fields.get("blockOrder", [])
+    if order and all(order.count(kind) == len(blocks) for kind, blocks in groups.items()) and all(k in groups for k in order):
+        streams = {k: iter(v) for k, v in groups.items()}
+        return [next(streams[k]) for k in order]
+    return [block for blocks in groups.values() for block in blocks]
+
+
+def pi_entry(row, *, rpc=False):
     base = {"id": row.id, "parentId": row.parent, "timestamp": row.timestamp or "1970-01-01T00:00:00.000Z"}
     fields = row.pi_fields
-    text_blocks = [{"type": "text", "text": row.content}] if row.content else []
-    parts = fields.get("textParts")
-    if isinstance(parts, list) and all(isinstance(t, str) for t in parts) and "\n".join(parts) == row.content:
-        text_blocks = [{"type": "text", "text": t} for t in parts]
+    if row.role == "shell" and "bash" in fields:
+        return {**base, "type": "message", "message": {**fields["bash"], "role": "bashExecution",
+                "output": row.content, "timestamp": message_timestamp(row)}}
+    blocks = message_blocks(row)
     if row.role == "user":
-        content = row.content
-        if row.images or fields.get("blocks"):
-            content = text_blocks
-            content.extend({"type": "image", "mimeType": image["mime"], "data": image["data"]} for image in row.images)
+        content = blocks if row.images or fields.get("blocks") else row.content
         return {**base, "type": "message", "message": {"role": "user", "content": content, "timestamp": message_timestamp(row)}}
     if row.role == "assistant" and fields.get("assistant"):
         return {**base, "type": "message", "message": {**fields["assistant"], "role": "assistant",
-                "content": text_blocks, "timestamp": message_timestamp(row)}}
+                "content": blocks, "timestamp": message_timestamp(row)}}
+    if row.role == "assistant" and rpc and row.tool_calls and "toolNames" in fields:
+        for call, name in zip((b for b in blocks if b["type"] == "toolCall"), fields["toolNames"]):
+            call["name"] = name
+        message = {"role": "assistant", "content": blocks, "stopReason": "toolUse", "timestamp": message_timestamp(row)}
+        if row.usage:
+            message["usage"] = row.usage
+        return {**base, "type": "message", "message": message}
+    if row.role == "tool" and row.tool_call_id and (fields.get("nativeToolResult") or rpc and "toolName" in fields and "isError" in fields):
+        return {**base, "type": "message", "message": {"role": "toolResult", "toolCallId": row.tool_call_id,
+                "toolName": fields["toolName"], "isError": fields["isError"],
+                "content": blocks, "timestamp": message_timestamp(row)}}
     if row.role == "compaction":
         record = {**base, "type": "compaction", "summary": row.content, "firstKeptEntryId": row.first_kept}
         if "tokensBefore" in fields:
@@ -53,10 +92,41 @@ def pi_entry(row):
     setting = fields.get("setting")
     if row.role == "note" and setting in SETTING_FIELDS:
         return {**base, "type": setting, **{k: fields[k] for k in SETTING_FIELDS[setting]}}
-    if row.role == "assistant" and not row.tool_calls:
-        # Older local replies have no measured Pi usage or provider envelope.
-        return {**base, "type": "custom_message", "customType": "corps.assistant", "display": True, "content": row.content}
+    if row.role in ("assistant", "tool"):
+        # Local replies without a Pi provider envelope are visible history in Pi.
+        # Never manufacture provider usage or expose the original tool arguments.
+        details = {}
+        if row.usage:
+            details["usage"] = row.usage
+        if row.tool_calls:
+            details["calls"] = [{"id": c["id"], "name": c["name"]} for c in row.tool_calls]
+        if row.tool_call_id:
+            details["toolCallId"] = row.tool_call_id
+        for key in ("toolName", "isError", "toolNames", "timestamp"):
+            if key in fields:
+                details[key] = fields[key]
+        content = [b for b in blocks if b["type"] != "toolCall"] if row.images else row.content
+        record = {**base, "type": "custom_message", "customType": "corps." + row.role, "display": True, "content": content}
+        if details:
+            record["details"] = details
+        return record
     return {**base, "type": "custom", "customType": "corps.history", "data": {"role": row.role, "text": row.content}}
+
+
+def check_record_size(record, size):
+    message = record.get("message")
+    content = None
+    if record.get("type") == "message" and isinstance(message, dict) and message.get("role") in ("user", "assistant", "toolResult"):
+        content = message.get("content")
+    elif record.get("type") == "custom_message" and record.get("customType") in ("corps.assistant", "corps.tool"):
+        content = record.get("content")
+    images = [p for p in content if isinstance(p, dict) and p.get("type") == "image"] if isinstance(content, list) else []
+    if len(images) > 4 or size > MAX_IMAGE_RECORD:
+        raise ValueError("Pi session exceeds the exchange limit")
+    attachments = [image_attachment(p) for p in images]
+    if size - sum(len(p["data"]) for p in attachments) > MAX_LINE:
+        raise ValueError("Pi session exceeds the exchange limit")
+    return attachments
 
 
 def export_pi_session(session, path):
@@ -70,7 +140,8 @@ def export_pi_session(session, path):
         nonlocal total
         line = (json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
         total += len(line)
-        if len(line) > MAX_LINE or total > MAX_FILE:
+        check_record_size(record, len(line))
+        if total > MAX_FILE:
             raise ValueError("Pi session exceeds the exchange limit")
         stream.write(line)
     descriptor, temp_name = tempfile.mkstemp(dir=path.parent)
@@ -122,9 +193,88 @@ def _content(value):
     for part in value:
         if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
             text.append(part["text"])
-        elif isinstance(part, dict) and part.get("type") == "image":
-            text.append("[Image kept in the original Pi session]")
     return "\n".join(text)
+
+
+def saved_calls(calls):
+    saved = []
+    for call in calls:
+        if not isinstance(call, dict) or not all(isinstance(call.get(k), str) and call[k] for k in ("id", "name")):
+            raise ValueError("Pi tool call requires an ID and name")
+        saved.append({"id": call["id"], "name": call["name"], "arguments": "{}"})
+    return saved
+
+
+def read_message(message, images, *, custom=False):
+    role = message.get("role")
+    fields = {}
+    if type(message.get("timestamp")) is int:
+        fields["timestamp"] = message["timestamp"]
+    if role == "bashExecution":
+        if not all(isinstance(message.get(k), str) for k in ("command", "output")):
+            raise ValueError("Invalid Pi bash entry")
+        bash = {"command": message["command"]}
+        for key, expected in (("exitCode", int), ("cancelled", bool), ("truncated", bool),
+                              ("excludeFromContext", bool), ("fullOutputPath", str)):
+            if message.get(key) is not None:
+                if type(message[key]) is not expected:
+                    raise ValueError(f"Invalid Pi bash field: {key}")
+                bash[key] = message[key]
+        fields["bash"] = bash
+        return {"role": "shell", "content": message["output"], "pi_fields": fields}
+
+    content = message.get("content")
+    text = _content(content)
+    if role not in ("user", "assistant", "toolResult"):
+        return {"role": "note", "content": text}
+    row = {"role": role if role != "toolResult" else "tool", "content": text, "pi_fields": fields}
+    blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+    if isinstance(content, list) and role == "user":
+        fields["blocks"] = True
+    if images:
+        row["images"] = images
+    parts = [b["text"] for b in blocks if b.get("type") == "text" and isinstance(b.get("text"), str)]
+    if len(parts) > 1 or parts == [""]:
+        fields["textParts"] = parts
+    order = [b["type"] for b in blocks if b.get("type") in ("text", "image", "toolCall")]
+    if len(set(order)) > 1:
+        fields["blockOrder"] = order
+    if role == "assistant":
+        calls = saved_calls(b for b in blocks if b.get("type") == "toolCall")
+        if calls:
+            row["tool_calls"] = calls
+        envelope = ("api", "provider", "model", "stopReason")
+        if (not custom and isinstance(content, list) and all(isinstance(message.get(k), str) for k in envelope)
+                and (usage := measured_usage(message.get("usage"))) is not None):
+            fields["assistant"] = {**{k: message[k] for k in envelope}, "usage": usage}
+    if role == "toolResult":
+        if isinstance(message.get("toolCallId"), str) and message["toolCallId"]:
+            row["tool_call_id"] = message["toolCallId"]
+        if isinstance(message.get("toolName"), str):
+            fields["toolName"] = message["toolName"]
+        if type(message.get("isError")) is bool:
+            fields["isError"] = message["isError"]
+        if not custom and row.get("tool_call_id") and "toolName" in fields and "isError" in fields:
+            fields["nativeToolResult"] = True
+    return row
+
+
+def read_local_message(raw, images):
+    details = raw.get("details", {})
+    if not isinstance(details, dict):
+        raise ValueError("Invalid corps message details")
+    role = "assistant" if raw["customType"] == "corps.assistant" else "toolResult"
+    row = read_message({**details, "role": role, "content": raw.get("content")}, images, custom=True)
+    if role == "assistant":
+        row["tool_calls"] = saved_calls(details.get("calls", []))
+        names = details.get("toolNames")
+        if isinstance(names, list) and len(names) == len(row["tool_calls"]) and all(isinstance(n, str) for n in names):
+            row["pi_fields"]["toolNames"] = names
+        usage = details.get("usage")
+        if isinstance(usage, dict):
+            row["usage"] = {k: usage[k] for k in ("input", "output", "cacheRead", "cacheWrite", "totalTokens")
+                            if type(usage.get(k)) is int and usage[k] >= 0}
+    return row
 
 
 def import_pi_session(path, name):
@@ -139,15 +289,16 @@ def import_pi_session(path, name):
         head = None
         active_marker = False
         total = file.tell()
-        while line := file.readline(MAX_LINE + 1):
+        while line := file.readline(MAX_IMAGE_RECORD + 1):
             total += len(line)
-            if len(line) > MAX_LINE or total > MAX_FILE:
+            if len(line) > MAX_IMAGE_RECORD or total > MAX_FILE:
                 raise ValueError("Pi session exceeds the import limit")
             if not line.strip():
                 continue
             raw = json.loads(line.decode("utf-8"))
             if not isinstance(raw, dict):
                 raise ValueError("Invalid Pi entry")
+            images = check_record_size(raw, len(line))
             identity = raw.get("id") if header["version"] != 1 else raw.get("id") or uuid4().hex
             parent = raw.get("parentId") if header["version"] != 1 else head
             if not isinstance(identity, str) or not identity or identity in ids or (
@@ -157,29 +308,10 @@ def import_pi_session(path, name):
             fields = {}
             role, text = "note", f"Pi entry: {kind}"
             kept = None
+            payload = {}
             active_marker = kind == "custom" and raw.get("customType") == "corps.active-leaf"
             if kind == "message" and isinstance(raw.get("message"), dict):
-                message = raw["message"]
-                if type(message.get("timestamp")) is int:
-                    fields["timestamp"] = message["timestamp"]
-                text = _content(message.get("content"))
-                if message.get("role") in {"user", "assistant"}:
-                    role = message["role"]
-                    blocks = message.get("content")
-                    only_text = isinstance(blocks, list) and all(isinstance(b, dict) and b.get("type") == "text"
-                                                                 and isinstance(b.get("text"), str) for b in blocks)
-                    if only_text and (len(blocks) > 1 or blocks and not text):
-                        fields["textParts"] = [b["text"] for b in blocks]
-                    if role == "user" and isinstance(blocks, list):
-                        fields["blocks"] = True
-                    if (role == "assistant" and only_text
-                            and all(isinstance(message.get(k), str) for k in ("api", "provider", "model", "stopReason"))
-                            and (usage := measured_usage(message.get("usage"))) is not None):
-                        fields["assistant"] = {k: message[k] for k in ("api", "provider", "model", "stopReason")}
-                        fields["assistant"]["usage"] = usage
-                elif message.get("role") == "toolResult":
-                    role = "shell"
-                    text = f"Imported Pi tool result ({message.get('toolName', 'tool')}):\n{text}"
+                payload = read_message(raw["message"], images)
             elif kind in {"compaction", "branch_summary"} and isinstance(raw.get("summary"), str):
                 role, text = "branch-summary", raw["summary"]
                 first = raw.get("firstKeptEntryId")
@@ -194,12 +326,12 @@ def import_pi_session(path, name):
                     fields["fromId"] = raw["fromId"]
             elif kind in SETTING_FIELDS and all(isinstance(raw.get(k), str) for k in SETTING_FIELDS[kind]):
                 fields = {"setting": kind, **{k: raw[k] for k in SETTING_FIELDS[kind]}}
-            elif kind == "custom_message" and raw.get("customType") == "corps.assistant":
-                role, text = "assistant", _content(raw.get("content"))
+            elif kind == "custom_message" and raw.get("customType") in ("corps.assistant", "corps.tool"):
+                payload = read_local_message(raw, images)
             elif kind == "custom" and raw.get("customType") == "corps.history" and isinstance(raw.get("data"), dict):
                 text = _content(raw["data"].get("text"))
             records.append({"id": identity, "parent": parent, "timestamp": raw.get("timestamp") or "",
-                            "role": role, "content": text, "first_kept": kept, "pi_fields": fields})
+                            "role": role, "content": text, "first_kept": kept, "pi_fields": fields, **payload})
             ids.add(identity)
             head = identity
         if active_marker:

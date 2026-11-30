@@ -60,8 +60,8 @@ class RpcClient:
         finally:
             self.records.put(None)
 
-    def send(self, command, **fields):
-        self.process.stdin.write((json.dumps({"type": command, "id": command, **fields}) + "\n").encode())
+    def send(self, kind, **fields):
+        self.process.stdin.write((json.dumps({"type": kind, "id": kind, **fields}) + "\n").encode())
         self.process.stdin.flush()
 
     def next(self):
@@ -71,11 +71,11 @@ class RpcClient:
             raise AssertionError(self.errors.read().decode(errors="replace")[:1200])
         return record
 
-    def request(self, command, **fields):
-        self.send(command, **fields)
+    def request(self, kind, **fields):
+        self.send(kind, **fields)
         while True:
             record = self.next()
-            if record.get("id") == command:
+            if record.get("id") == kind and record["type"] == "response":
                 return record
 
     def close(self):
@@ -173,6 +173,53 @@ def fixture_endpoint(read_paths=(), inspect_request=None):
 
 
 class PiExchangeTest(unittest.TestCase):
+    def test_local_receipts_keep_call_identity_error_and_measured_usage_after_exchange(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "local.jsonl"
+            session = ChatSession("local")
+            call = session.add_message("assistant", "Checking files", usage={"input": 4}, tool_calls=[
+                {"id": "one", "name": "dispatch_tool", "arguments": "local-secret"},
+                {"id": "two", "name": "dispatch_tool", "arguments": "{}"}])
+            call.pi_fields["toolNames"] = ["read-file", "read-file"]
+            for identity, error in (("one", False), ("two", True)):
+                row = session.add_message("tool", "missing" if error else "found", tool_call_id=identity)
+                row.pi_fields.update(toolName="read-file", isError=error)
+            session.switch(call.id)
+            export_pi_session(session, path)
+            self.assertNotIn("local-secret", path.read_text())
+            restored = import_pi_session(path, "again")
+            self.assertEqual(restored.head, call.id)
+            self.assertEqual(restored.usage_stats(), session.usage_stats())
+            saved_call = restored.entries[call.id]
+            self.assertEqual(saved_call.tool_calls, [{**c, "arguments": "{}"} for c in call.tool_calls])
+            self.assertEqual(saved_call.pi_fields["toolNames"], ["read-file", "read-file"])
+            receipts = [r for r in restored.entries.values() if r.role == "tool"]
+            self.assertEqual([(r.tool_call_id, r.pi_fields["toolName"], r.pi_fields["isError"]) for r in receipts],
+                             [("one", "read-file", False), ("two", "read-file", True)])
+
+    def test_image_exchange_limits_count_binary_separately(self):
+        import base64
+        from io import BytesIO
+        from PIL import Image
+        from _runtime.pi_session import MAX_LINE
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            file = root / "source.jsonl"
+            rows = branch_fixture(root)
+            png = BytesIO()
+            Image.new("RGB", (650, 650)).save(png, format="PNG", compress_level=0)
+            image = {"type": "image", "mimeType": "image/png", "data": base64.b64encode(png.getvalue()).decode()}
+            rows[-1]["message"]["content"] = [image]
+            write_jsonl(file, rows)
+            target = root / "export.jsonl"
+            export_pi_session(import_pi_session(file, "local"), target)
+            self.assertEqual(import_pi_session(target, "again").messages[-1].images[0]["data"], image["data"])
+            for blocks in ([{**image, "data": "bad!"}], [image] * 5, [image, {"type": "text", "text": "x" * MAX_LINE}]):
+                rows[-1]["message"]["content"] = blocks
+                write_jsonl(file, rows)
+                with self.assertRaises(ValueError):
+                    import_pi_session(file, "invalid")
+
     def test_export_preserves_all_branches_and_selected_ancestor_without_activating_notes(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -213,12 +260,13 @@ class PiExchangeTest(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv("CORPS_PI_CHECKOUT"), "set CORPS_PI_CHECKOUT to run against the upstream CLI")
 class LivePiRpcTest(unittest.TestCase):
-    def clients(self, stack, base_url=None, reads=False, extra_models=(), settings=None):
-        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+    def clients(self, stack, base_url=None, reads=False, extra_models=(), settings=None, root=None, records=None):
+        root = root or Path(stack.enter_context(tempfile.TemporaryDirectory()))
         source = root / "source.jsonl"
-        write_jsonl(source, branch_fixture(root))
+        write_jsonl(source, records or branch_fixture(root))
         sessions = root / "sessions"
-        SessionManager(sessions).save_session(import_pi_session(source, "fixture"))
+        subprocess.run([sys.executable, "-B", str(SRC / "main.py"), "import-pi", str(source), "--name", "fixture",
+                        "--session-dir", str(sessions)], check=True, capture_output=True, cwd=root)
         exported = root / "exchange.jsonl"
         subprocess.run([sys.executable, "-B", str(SRC / "main.py"), "export-pi", "fixture", str(exported),
                         "--session-dir", str(sessions)], check=True, capture_output=True, cwd=root)
@@ -254,6 +302,134 @@ class LivePiRpcTest(unittest.TestCase):
             stack.callback(client.close)
             clients.append(client)
         return clients
+
+    def test_reopen_images_receipts_and_branches_in_real_clients(self):
+        import base64
+        from io import BytesIO
+        from PIL import Image
+        with ExitStack() as stack:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            seen = []
+            url, _, _ = stack.enter_context(fixture_endpoint(inspect_request=seen.append))
+            rows = branch_fixture(root)
+            photos = []
+            for color in ("red", "blue"):
+                png = BytesIO()
+                Image.new("RGB", (1, 1), color).save(png, format="PNG")
+                photos.append({"type": "image", "mimeType": "image/png", "data": base64.b64encode(png.getvalue()).decode()})
+            caption = [{"type": "text", "text": "before"}, photos[0], {"type": "text", "text": "after"}]
+            rows[2]["message"]["content"] = caption
+            rows[4]["message"].update(stopReason="toolUse", content=[{"type": "toolCall", "name": "read",
+                "id": "r1", "arguments": {"path": "local-secret"}}])
+            rows[-1]["parentId"] = "private"
+            rows[5:5] = [
+                {**rows[4], "id": "result", "parentId": "reply", "message": {"role": "toolResult", "toolName": "read",
+                 "toolCallId": "r1", "isError": True, "timestamp": 12, "content": [{"type": "text", "text": "missing"}, photos[1]]}},
+                {**rows[4], "id": "private", "parentId": "result", "message": {"role": "bashExecution", "command": "echo hidden-33",
+                 "output": "hidden-33", "cancelled": False, "exitCode": 0, "truncated": False, "excludeFromContext": True, "timestamp": 13}},
+            ]
+            clients = self.clients(stack, url, root=root, records=rows)
+            target = root / "exchange.jsonl"
+            self.assertNotIn("local-secret", target.read_text())
+            restored = import_pi_session(target, "roundtrip")
+            self.assertEqual(restored.head, "right")
+            self.assertEqual(restored.entries["left"].parent, "one")
+            self.assertEqual(restored.entries["result"].images[0]["data"], photos[1]["data"])
+            for client in clients:
+                entries = client.request("get_entries")["data"]["entries"]
+                messages = {r["id"]: r["message"] for r in entries if r["type"] == "message"}
+                self.assertEqual(messages["one"]["content"], caption)
+                self.assertEqual(messages["reply"]["content"][0], {"type": "toolCall", "name": "read", "id": "r1", "arguments": {}})
+                self.assertEqual(messages["result"], rows[5]["message"])
+                self.assertEqual(messages["private"], rows[6]["message"])
+                self.assertEqual(messages["left"]["content"], "left branch")
+                client.send("prompt", message="resume the selected branch")
+                client.until_settled()
+                history = seen[-1]["messages"]
+                self.assertNotIn("hidden-33", str(history))
+                self.assertNotIn("left branch", str(history))
+                self.assertIn("right branch", str(history))
+                self.assertTrue(any(m.get("tool_call_id") == "r1" and "missing" in str(m["content"]) for m in history))
+                multimodal = [m["content"] for m in history if isinstance(m.get("content"), list)
+                              and any(p.get("type") == "image_url" for p in m["content"])]
+                self.assertEqual([p["type"] for p in multimodal[0]], ["text", "image_url", "text"])
+                self.assertEqual([p["image_url"]["url"] for parts in multimodal for p in parts if p["type"] == "image_url"],
+                                 ["data:image/png;base64," + image["data"] for image in photos])
+
+    def test_bash_workdir_status_context_and_child_cancellation(self):
+        import shlex
+        import socket
+        import time
+
+        with ExitStack() as stack:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            seen = []
+            url, _, _ = stack.enter_context(fixture_endpoint(inspect_request=seen.append))
+            (root / "check.py").write_text("import os,sys\nprint(os.path.realpath('.'))\nsys.exit(int(sys.argv[1]))\n")
+            (root / "child.py").write_text("import os,socket,time\ns=socket.socket()\ns.bind(('127.0.0.1',0))\n"
+                "s.listen()\nprint('READY',s.getsockname()[1],os.getpid(),flush=True)\ntime.sleep(30)\n")
+            (root / "parent.py").write_text("import subprocess,sys\nsubprocess.run([sys.executable,'child.py'],check=True)\n")
+            python = shlex.quote(Path(sys.executable).as_posix())
+            for client in self.clients(stack, url, root=root):
+                for code in (0, 7):
+                    result = client.request("bash", command=f"{python} check.py {code}")
+                    self.assertTrue(result["success"], result)
+                    self.assertEqual(result["data"]["exitCode"], code)
+                    self.assertEqual(Path(result["data"]["output"].strip()).resolve(), root.resolve())
+                for private, tag in ((True, "private-77"), (False, "public-22")):
+                    self.assertTrue(client.request("bash", command="echo " + tag, excludeFromContext=private)["success"])
+                client.send("prompt", message="check the command history")
+                client.until_settled()
+                self.assertIn("public-22", json.dumps(seen[-1]["messages"]))
+                self.assertNotIn("private-77", json.dumps(seen[-1]["messages"]))
+                client.send("bash", command=f"{python} parent.py")
+                output = ""
+                while "\n" not in output:
+                    event = client.next()
+                    if event["type"] == "bash_execution_update":
+                        self.assertEqual(event["id"], "bash")
+                        output += event["delta"]
+                    else:
+                        self.assertNotEqual(event.get("command"), "bash", event)
+                port, pid = map(int, output.split("READY ")[1].split())
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    pass
+                if os.name == "nt":
+                    import _winapi
+                    child = _winapi.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE
+                    stack.callback(_winapi.CloseHandle, child)
+                client.send("abort_bash")
+                replies = {}
+                while set(replies) != {"bash", "abort_bash"}:
+                    event = client.next()
+                    if event["type"] == "response":
+                        replies[event["command"]] = event
+                self.assertTrue(replies["abort_bash"]["success"])
+                self.assertTrue(replies["bash"]["data"]["cancelled"])
+                self.assertIsNone(replies["bash"]["data"].get("exitCode"))
+                if os.name == "nt":
+                    self.assertEqual(_winapi.WaitForSingleObject(child, 3000), 0, "grandchild is still running")
+                else:
+                    deadline = time.monotonic() + 3
+                    while True:
+                        try:
+                            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                                pass
+                        except ConnectionRefusedError:
+                            break
+                        self.assertLess(time.monotonic(), deadline, "child process still owns its listening socket")
+                        time.sleep(0.05)
+                self.assertEqual(client.request("bash", command="echo resumed")["data"]["output"], "resumed\n")
+                command = "for ((i=0;i<2500;i++)); do echo line-$i; done"
+                limited = client.request("bash", command=command, excludeFromContext=True)["data"]
+                self.assertTrue(limited["truncated"])
+                self.assertEqual(limited["output"].splitlines(), [f"line-{i}" for i in range(500, 2500)])
+                log = Path(limited["fullOutputPath"]).resolve()
+                self.assertTrue(log.is_relative_to(root.resolve()))
+                deadline = time.monotonic() + 3
+                while (not log.is_file() or log.stat().st_size < len("line-0\n") * 2500) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(log.read_text().splitlines(), [f"line-{i}" for i in range(2500)])
 
     def test_images_reach_model_for_prompt_steer_and_follow_up_and_clear_discards_them(self):
         import base64
@@ -377,7 +553,7 @@ class LivePiRpcTest(unittest.TestCase):
             paths = (root / "available.txt", root / "missing.txt")
             paths[0].write_text("offline read succeeded", encoding="utf-8")
             url, _, _ = stack.enter_context(fixture_endpoint(paths))
-            for kind, client in zip(("pi", "corps"), self.clients(stack, url, reads=True)):
+            for kind, client in zip(("pi", "corps"), self.clients(stack, url, reads=True, root=root)):
                 client.send("prompt", message="Read the two fixture files.")
                 events = []
                 while not events or events[-1]["type"] != "agent_settled":
@@ -419,6 +595,17 @@ class LivePiRpcTest(unittest.TestCase):
                     self.assertEqual(stats["tokens"]["total"], 15)
                     self.assertEqual(stats["usageReports"]["total"], 3)
                     self.assertEqual(stats["usageReports"]["cost"], 1)
+                    saved = client.request("get_messages")["data"]["messages"]
+                    self.assertEqual([(m["toolCallId"], m["toolName"], m["isError"]) for m in saved if m["role"] == "toolResult"],
+                                     [("read_0", "read-file", False), ("read_1", "read-file", True)])
+                    local = SessionManager(root / "sessions").load_session("fixture")
+                    target = root / "completed.jsonl"
+                    export_pi_session(local, target)
+                    reopened = import_pi_session(target, "completed")
+                    self.assertEqual(reopened.usage_stats(), local.usage_stats())
+                    self.assertEqual([(r.tool_call_id, r.pi_fields["toolName"], r.pi_fields["isError"])
+                                      for r in reopened.messages if r.role == "tool"],
+                                     [("read_0", "read-file", False), ("read_1", "read-file", True)])
 
     def test_same_client_can_read_exported_tree_and_fork_inactive_branch(self):
         with ExitStack() as stack:

@@ -17,9 +17,9 @@ def anthropic_request(model, messages, tools, stream):
         if message.role == "tool":
             parts = [{"type": "tool_result", "tool_use_id": message.tool_call_id, "content": message.content}]
         else:
-            parts = [{"type": "text", "text": message.content}] if message.content.strip() else []
-            parts.extend({"type": "image", "source": {"type": "base64", "media_type": image["mime"], "data": image["data"]}}
-                         for image in message.images)
+            parts = [p if p["type"] == "text" else
+                     {"type": "image", "source": {"type": "base64", "media_type": p["mimeType"], "data": p["data"]}}
+                     for p in message.content_parts() if p["type"] != "text" or p["text"].strip()]
             parts.extend({"type": "tool_use", "id": call.id, "name": call.name, "input": json.loads(call.arguments)}
                          for call in message.tool_calls)
         if not parts:

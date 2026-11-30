@@ -24,6 +24,17 @@ class ChatMessage:
     pi_fields: Dict[str, Any] = field(default_factory=dict)
     usage: Dict[str, int] = field(default_factory=dict)
 
+    @property
+    def excluded(self):
+        return self.role == "shell" and self.pi_fields.get("bash", {}).get("excludeFromContext") is True
+
+    def context_text(self):
+        bash = self.pi_fields.get("bash") if self.role == "shell" else None
+        if bash is None:
+            return self.content
+        status = "cancelled" if bash.get("cancelled") else f"exit {bash.get('exitCode', 'unknown')}"
+        return f"Command: {bash['command']} ({status})\n{self.content}"
+
     def to_dict(self):
         data = {
             "role": self.role,
@@ -126,16 +137,16 @@ class ChatSession:
         branch = self.messages
         summary = next((row for row in reversed(branch) if row.role == "compaction"), None)
         if summary is None:
-            return None, branch
+            return None, [row for row in branch if not row.excluded]
         cut = next(index for index, row in enumerate(branch) if row.id == summary.first_kept)
         return summary, [row for index, row in enumerate(branch)
-                         if row.role == "system" or index >= cut and row.role != "compaction"]
+                         if not row.excluded and (row.role == "system" or index >= cut and row.role != "compaction")]
 
     def to_transcript(self) -> str:
         transcript = []
         for msg in self.messages:
-            if msg.role not in {"compaction", "branch-summary", "note"}:
-                transcript.append(f"{msg.role.upper()}: {msg.content}")
+            if not msg.excluded and msg.role not in {"compaction", "branch-summary", "note"}:
+                transcript.append(f"{msg.role.upper()}: {msg.context_text()}")
         return "\n\n".join(transcript)
 
     def rename(self, new_name: str):

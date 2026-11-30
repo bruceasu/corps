@@ -1,7 +1,7 @@
 # FD-161: corps 补齐 pi 的 OAuth、包生态与协议兼容
 
 **Status:** In Progress
-**Revision:** 7
+**Revision:** 8
 **Priority:** Medium
 **Evidence policy:** Markdown
 **Review policy:** Independent
@@ -19,6 +19,7 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 
 ## Verification
 
+- Revision 8 在 Windows 使用 Pi 1.0.2 临时副本、隔离会话和本机回环服务，执行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli`，58 项通过。10 个变更 Python 文件通过内存编译。命令产生 2,500 行时，两个 CLI 都返回最后 2,000 行，完整日志可读。会话交换用例还核对超过 1 MiB 的 PNG、图文顺序、成功和失败的工具回执、分支隔离及原始工具参数脱敏。
 - Revision 7 在临时 Pi 源码副本安装锁定的依赖并校验模型目录的 SHA-256。设置 `CORPS_PI_CHECKOUT` 和 `PYTHONPATH=src;src/tests`，执行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli`，54 项通过。覆盖回环模型接收图片、超过 1 MiB 的纯图片输入、取消队列、模型控制、跨进程恢复、重试次数和事件顺序。11 个变更 Python 文件通过内存编译。模型响应和 HTTP 503 均由本机测试服务产生。
 - Revision 6 的同组回归通过 46 项，包括 Pi 与 corps 的多工具成功、单项失败和取消对照，以及会话选择、图片草稿和用量记录。14 个变更 Python 文件通过内存编译。
 
@@ -27,6 +28,9 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 - %% NEEDS_INPUT: 真实 OAuth 和模型协议验收依赖目标服务的测试账号和调用授权。先完成不依赖真实凭据的协议与本地实现。
 
 ## 当前进度
+
+- 1.3 实现本地 RPC 的 `bash` 和 `abort_bash`。在 Windows 用相同的客户端驱动 Pi 与 corps，核对工作目录、退出码、流式输出、取消后的复用，并通过操作系统进程句柄确认孙进程已退出。设置 `excludeFromContext` 的命令可在会话中查看，续问时回环服务只收到公开输出。
+- 1.3 会话交换保留用户图文顺序、工具回执里的图片、工具调用 ID、已记录的错误状态及分支。真实 Pi CLI 和重新启动的 corps CLI 读取同一组记录，回环模型收到选中分支内的图片和历史回执。本地未完整记录的供应商用量保留已知字段，工具原始参数继续脱敏。Linux/macOS 的进程树取消、其余 RPC 和终端行为仍待验收。
 
 - 1.3 在相同回环服务上运行 Pi 1.0.2 与 Python RPC 客户端对照。逐条比对首次提问、插话和后续消息的图片字节，验证清空队列释放附件。模型实际收到切换后的模型 ID 与推理参数。设置显示名称后，原会话 ID、文件路径及重新打开后的名称均已核对。
 - 1.3 原生回合按单次模型请求重试。工具成功和失败回执先保存，再发送模型请求。回环服务在收到两份回执后注入 HTTP 503，对照重试成功、等待时取消及停用重试三条路径；成功路径两次请求的消息完全相同，三条路径的工具均各执行一次。已核对重试与 Agent 开始、结束、稳定事件的次序。模型目录的供应商完整描述、完整 RPC 事件载荷与真实账号验收仍待完成。
@@ -45,7 +49,7 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 
 - 已实现用户自有公开 OAuth 客户端的通用授权码和 PKCE 核心，支持外部浏览器、本机回调和手工回填地址。令牌绑定注册配置；Windows 使用当前用户的 DPAPI，其他系统要求可用的系统密钥环。服务专有协议另行适配。 [RFC 8252](https://www.rfc-editor.org/rfc/rfc8252.html) · [RFC 7636](https://www.rfc-editor.org/rfc/rfc7636.html) · [Windows DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)
 - 常规 CLI 已接入 `auth login/status/logout`，模型运行时对已登记的 HTTPS 兼容端点使用与注册配置匹配的令牌。刷新与本机注销通过跨进程锁协调。
-- `import-pi` 已接入 CLI。导入 Pi v1–v3 文本、分支和可定位的压缩摘要，历史系统文本留在本地记录，图片原件留在来源会话。完整双向格式仍待逐项核对。
+- 首版 `import-pi` 接入 CLI 时支持 Pi v1–v3 文本、分支和可定位的压缩摘要，历史系统文本作为资料保存。图片双向交换见 Revision 8。
 - `.venv/Scripts/python.exe -B -m unittest test_oauth_cli` 五项通过，覆盖 PKCE 回调、合成令牌与端点绑定、Windows 临时凭据加密和 Pi 会话分支导入。内存编译七个后续文件通过，实际供应商登录未运行，本 FD 仍需独立复审。
 
 ## Sources

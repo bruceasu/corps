@@ -31,9 +31,11 @@ python src/main.py --mode rpc --no-session --no-mcp
 
 对支持公开 OAuth 客户端的自定义兼容端点，可以在对应 provider 下配置 `oauth`。填写自己注册的 `authorizationUrl`、`tokenUrl`、`clientId`、`scope` 和 `redirectUri`，例如 `http://127.0.0.1:49152/callback`。执行 `python src/main.py auth login <provider>`，远程环境可以加 `--paste`。Windows 以当前用户 DPAPI 保存凭据，其他平台需要受支持的系统密钥环。`auth status` 和 `auth logout` 查询或删除本地登录状态。真实供应商登录和专有订阅协议由各适配器单独验收。
 
-`python src/main.py import-pi <文件.jsonl> --name <新会话>` 可读取 Pi v1 至 v3 会话的文本和分支。`python src/main.py export-pi <已保存会话名> <新文件.jsonl>` 导出 Pi v3 会话树，可供 Pi 的 `--session` 打开。会话 ID、分支、原始消息时间与可定位的压缩边界均会保留；若选中的位置早于最后一条记录，导出文件会以一个对模型不可见的条目标出该位置。每行上限为 1 MiB，整个文件上限为 64 MiB，已有目标文件会受到保护。
+`python src/main.py import-pi <文件.jsonl> --name <新会话>` 可读取 Pi v1 至 v3 会话。`python src/main.py export-pi <已保存会话名> <新文件.jsonl>` 导出 Pi v3 会话树，可供 Pi 的 `--session` 打开。交换文件保留会话 ID、分支、选中位置、消息时间及可定位的压缩边界。每条消息最多 4 张图片，每张解码后最多 2 MiB。每行除图片数据外最多 1 MiB，整个文件最多 64 MiB。导出需要使用新的目标文件名。
 
-历史系统指令及工具回执在 Pi 导出中以历史资料保存。只有带实测用量和供应商记录的纯文本回复会还原为 Pi 原生助手消息；较早的本地回复以可见的 `corps.assistant` 消息保留文本。导入的图片原件仍在原 Pi 文件中。
+用户消息及工具回执内的图片随文件保存。带完整供应商记录及用量的助手回复使用 Pi 原生消息格式，工具调用与回执以原调用 ID 对应。缺少完整供应商记录的本地回复使用 Pi 可显示的 `corps.assistant` 与 `corps.tool` 历史消息，重新导入可恢复已记录的工具名称、成功或失败状态及用量。交换文件中的工具调用参数以空对象表示。历史系统说明作为资料保存。
+
+RPC 客户端可发送 `{"type":"bash","id":"check","command":"pwd"}`，命令在会话的工作目录执行。`bash_execution_update` 带上请求 ID 和本次新增的输出，完成响应包含合并的标准输出和错误输出，以及退出码。超出 2,000 行或 50 KiB 时，响应保留尾部并通过 `fullOutputPath` 给出完整日志。`{"type":"abort_bash"}` 可取消当前命令及其子进程。`excludeFromContext: true` 会把命令和输出留在会话记录中，后续模型请求会跳过该条记录。Windows 默认使用 Git Bash，通过 pywin32 的 Job Object 管理子进程。个人 `settings.json` 可用 `shellPath` 指定 Bash 路径。
 
 ### 恢复会话、粘贴图片与用量
 

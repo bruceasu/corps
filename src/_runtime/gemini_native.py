@@ -24,8 +24,8 @@ def gemini_request(messages, tools):
                 result["id"] = declared["id"]
             parts = [{"functionResponse": result}]
         else:
-            parts = [{"text": message.content}] if message.content else []
-            parts.extend({"inlineData": {"mimeType": image["mime"], "data": image["data"]}} for image in message.images)
+            parts = [{"text": p["text"]} if p["type"] == "text" else
+                     {"inlineData": {"mimeType": p["mimeType"], "data": p["data"]}} for p in message.content_parts()]
             for call in message.tool_calls:
                 part = call.provider_part or {"functionCall": {"name": call.name, "args": json.loads(call.arguments)}}
                 declared_calls[call.id] = part["functionCall"]

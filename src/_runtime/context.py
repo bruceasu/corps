@@ -40,7 +40,7 @@ def compact(session, provider, model, instructions="", *, keep=None, cancelled=N
 
 
 def summarize(entries, provider, model, instructions="", *, previous=None, cancelled=None):
-    source = "\n\n".join(f"{row.role}: {row.content}" for row in entries if row.role != "system")
+    source = "\n\n".join(f"{row.role}: {row.context_text()}" for row in entries if row.role != "system" and not row.excluded)
     if previous:
         source = "Previous summary:\n" + previous + "\n\n" + source
     if instructions:
