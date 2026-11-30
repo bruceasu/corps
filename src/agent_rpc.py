@@ -1,13 +1,15 @@
 """JSONL automation transport for the Python Agent."""
 
 import json
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Lock
 from uuid import uuid4
 
 from _runtime.llm_runtime import get_rotator
 from _runtime.model_catalog import list_models
 from _runtime.turn_control import TurnControl
+from extension_ui import use_extension_ui
 from session import ChatSession
 
 
@@ -39,12 +41,76 @@ def json_writer(out):
     return send
 
 
+class RpcDialogs:
+    def __init__(self, send):
+        self.send = send
+        self.lock = Lock()
+        self.pending = {}
+        self.closed = False
+
+    def request(self, fields, turn):
+        dialog_id = uuid4().hex
+        reply = Future()
+        try:
+            with self.lock:
+                if self.closed or turn.stop.is_set():
+                    return None
+                if fields["method"] != "notify":
+                    self.pending[dialog_id] = (fields, reply)
+                self.send({"type": "extension_ui_request", "id": dialog_id, **fields})
+            if fields["method"] == "notify":
+                return None
+            timeout = fields.get("timeout")
+            return reply.result(timeout=None if timeout is None else timeout / 1000)
+        except TimeoutError:
+            return None
+        finally:
+            with self.lock:
+                self.pending.pop(dialog_id, None)
+
+    def respond(self, dialog_id, record):
+        with self.lock:
+            pending = self.pending.get(dialog_id)
+            if pending is None:
+                return
+            fields, reply = pending
+            if reply.done():
+                return
+            if record.get("cancelled") is True:
+                value = None
+            elif fields["method"] == "confirm":
+                value = record.get("confirmed")
+                if type(value) is not bool:
+                    raise ValueError("Expected a boolean confirmation")
+            else:
+                value = record.get("value")
+                if not isinstance(value, str) or fields["method"] == "select" and value not in fields["options"]:
+                    raise ValueError("Invalid dialog response")
+            reply.set_result(value)
+
+    def cancel(self, *, close=False):
+        with self.lock:
+            self.closed |= close
+            for _, reply in self.pending.values():
+                if not reply.done():
+                    reply.set_result(None)
+
+
 def serve(agent, source, send):
+    dialogs = RpcDialogs(send)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        try:
+            _serve_commands(agent, source, send, dialogs, executor)
+        finally:
+            dialogs.cancel(close=True)
+
+
+def _serve_commands(agent, source, send, dialogs, executor):
     worker = None
     control = None
 
     def running():
-        return worker is not None and worker.is_alive() and not control.closed.is_set()
+        return worker is not None and not worker.done() and not control.closed.is_set()
 
     def state():
         return {"model": {"provider": agent.provider, "id": agent.model}, "isStreaming": running(),
@@ -53,7 +119,8 @@ def serve(agent, source, send):
 
     def execute(text, turn):
         try:
-            agent.prompt(text, control=turn)
+            with use_extension_ui(lambda fields: dialogs.request(fields, turn)):
+                agent.prompt(text, control=turn)
         except Exception:
             return
 
@@ -73,6 +140,9 @@ def serve(agent, source, send):
                 request_id = None
                 raise ValueError("Command id must be a string")
             command = request["type"]
+            if command == "extension_ui_response":
+                dialogs.respond(request_id, request)
+                continue
             response = {"type": "response", "command": command, "success": True}
             if request_id is not None:
                 response["id"] = request_id
@@ -82,9 +152,8 @@ def serve(agent, source, send):
                 if not isinstance(text, str) or not text.strip():
                     raise ValueError("Provide a non-empty message")
                 control = agent.new_control() if hasattr(agent, "new_control") else TurnControl()
-                worker = Thread(target=execute, args=(text, control))
                 send({**response, "data": {"disposition": "started"}})
-                worker.start()
+                worker = executor.submit(execute, text, control)
                 continue
             if command in {"prompt", "steer", "follow_up"}:
                 text = request.get("message")
@@ -100,6 +169,7 @@ def serve(agent, source, send):
             elif command == "abort":
                 if active:
                     control.stop.set()
+                    dialogs.cancel()
             elif command == "clear_queue":
                 response["data"] = {"messages": control.recover() if active else []}
             elif active:
@@ -189,9 +259,7 @@ def serve(agent, source, send):
                 agent.auto_compact = enabled
             elif command == "get_commands":
                 resources = agent.orchestrator.resources
-                templates = [] if resources is None else [{"name": name, "description": item[0], "source": "prompt"}
-                                                           for name, item in resources.templates.items()]
-                response["data"] = {"commands": templates}
+                response["data"] = {"commands": resources.list_commands() if resources is not None else []}
             elif command == "compact":
                 summary = agent.compact(request.get("customInstructions", ""))
                 response["data"] = {"compaction": summary.to_dict() if summary else None}
@@ -209,5 +277,3 @@ def serve(agent, source, send):
             if request_id is not None:
                 response["id"] = request_id
             send(response)
-    if worker is not None:
-        worker.join()

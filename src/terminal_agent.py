@@ -2,10 +2,44 @@
 
 import asyncio
 
-from prompt_toolkit.application import run_in_terminal
+from prompt_toolkit import PromptSession
+from prompt_toolkit.application import in_terminal, run_in_terminal
 from prompt_toolkit.patch_stdout import patch_stdout
 
 from _runtime.turn_control import TurnControl
+from extension_ui import use_extension_ui
+
+
+async def terminal_dialog(fields):
+    method = fields["method"]
+    if method == "notify":
+        print(fields["message"], flush=True)
+        return
+    title = fields["title"]
+    if method == "confirm":
+        label = f"{title}\n{fields['message']} [y/N] "
+    elif method == "select":
+        options = "\n".join(f"{i}. {item}" for i, item in enumerate(fields["options"], start=1))
+        label = f"{title}\n{options}\n> "
+    else:
+        label = title + (" (Esc, Enter to submit)" if method == "editor" else "") + "\n> "
+    prompt = PromptSession(multiline=method == "editor")
+    try:
+        read = prompt.prompt_async(label, default=fields.get("prefill", ""),
+                                   placeholder=fields.get("placeholder", ""))
+        timeout = fields.get("timeout")
+        value = await asyncio.wait_for(read, None if timeout is None else timeout / 1000)
+    except (EOFError, KeyboardInterrupt, asyncio.TimeoutError):
+        return None
+    if method == "confirm":
+        return value.strip().casefold() in ("y", "yes")
+    if method == "select":
+        options = fields["options"]
+        choice = value.strip()
+        if choice.isascii() and choice.isdigit() and len(choice) <= 8 and 1 <= int(choice) <= len(options):
+            return options[int(choice) - 1]
+        return value if value in options else None
+    return value
 
 
 async def run_terminal(cli):
@@ -14,6 +48,24 @@ async def run_terminal(cli):
     reader = None
     worker = None
     control = None
+    dialog = None
+    closing = False
+
+    async def show_dialog(fields):
+        nonlocal dialog
+        if closing or (control is not None and control.stop.is_set()):
+            return None
+        dialog = asyncio.current_task()
+        try:
+            async with in_terminal():
+                return await terminal_dialog(fields)
+        except asyncio.CancelledError:
+            return None
+        finally:
+            dialog = None
+
+    def display(fields):
+        return asyncio.run_coroutine_threadsafe(show_dialog(fields), loop).result()
 
     def start(text):
         def confirm(action):
@@ -30,7 +82,7 @@ async def run_terminal(cli):
 
         return asyncio.create_task(asyncio.to_thread(cli._complete_turn, text, control, confirm))
 
-    with patch_stdout():
+    with patch_stdout(), use_extension_ui(display):
         try:
             while True:
                 if reader is None:
@@ -76,7 +128,11 @@ async def run_terminal(cli):
                     elif text and text != "/abort":
                         if text.startswith(("/", "!")):
                             try:
-                                if cli._handle_command(text):
+                                name = text[1:].split(None, 1) if text.startswith("/") else []
+                                if (name and cli.resources is not None and name[0] in cli.resources.commands
+                                        and name[0] not in cli._builtin_commands):
+                                    await asyncio.to_thread(cli._handle_command, text)
+                                elif cli._handle_command(text):
                                     break
                                 if text == "/reload":
                                     prompt = cli._prompt_session()
@@ -107,6 +163,9 @@ async def run_terminal(cli):
                                 cli._next_draft = "\n\n".join([*drafts, cli._next_draft]).strip()
                         worker = cli._turn_control = None
         finally:
+            closing = True
+            if dialog is not None:
+                dialog.cancel()
             if reader is not None:
                 reader.cancel()
                 await asyncio.gather(reader, return_exceptions=True)

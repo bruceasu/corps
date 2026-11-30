@@ -9,6 +9,8 @@ import stat
 from pathlib import Path
 from uuid import uuid4
 
+from extension_ui import ExtensionUI
+
 
 def config_dir():
     return Path(os.getenv("CORPS_CONFIG_DIR", str(Path.home() / ".config" / "corps"))).expanduser()
@@ -48,6 +50,7 @@ class Resources:
         self.trust_project = trust_project
         self.extra_extensions = tuple(Path(path).expanduser().resolve() for path in extensions)
         self.load_extensions = load_extensions
+        self.ui = ExtensionUI()
         self.reload()
 
     def reload(self):
@@ -60,6 +63,7 @@ class Resources:
         self.tools = {}
         self.listeners = {}
         self.skills = {}
+        self.command_sources = {}
         packages = self.packages()
         layers = [self.home, *packages]
         if self.trust_project:
@@ -82,10 +86,12 @@ class Resources:
                 metadata, body = frontmatter(load_text(path))
                 description = metadata.get("description") or (body.splitlines()[0] if body else "")
                 self.templates[path.stem] = (str(description), body)
+                self.command_sources["prompt", path.stem] = self._source_info(path, directory, packages)
             for path in sorted((directory / "skills").glob("*/SKILL.md")) + sorted((directory / "skills").glob("*.md")):
                 metadata, body = frontmatter(load_text(path))
                 name = str(metadata.get("name") or (path.parent.name if path.name == "SKILL.md" else path.stem))
                 self.skills[name] = (str(metadata.get("description", "")), path, body)
+                self.command_sources["skill", name] = self._source_info(path, directory, packages)
 
         instructions = []
         names = ("AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD")
@@ -103,9 +109,24 @@ class Resources:
         self.instructions = "\n\n".join(instructions)
 
         if self.load_extensions:
-            files = [path for layer in layers if layer.name != ".pi" for path in sorted((layer / "extensions").glob("*.py"))]
-            for path in dict.fromkeys([*files, *self.extra_extensions]):
+            files = {path.resolve(): layer for layer in layers if layer.name != ".pi"
+                     for path in sorted((layer / "extensions").glob("*.py"))}
+            files.update(dict.fromkeys(self.extra_extensions))
+            for path, layer in files.items():
+                before = set(self.commands)
                 self._load_extension(path)
+                for name in self.commands.keys() - before:
+                    self.command_sources["extension", name] = self._source_info(path, layer, packages)
+
+    def _source_info(self, path, directory, packages):
+        info = {"path": str(path.absolute()), "source": "auto", "scope": "user", "origin": "top-level"}
+        if directory is None:
+            info.update(source="cli", scope="temporary")
+        elif directory in packages:
+            info.update(source="local", origin="package", baseDir=str(directory))
+        elif directory != self.home:
+            info["scope"] = "project"
+        return info
 
     def packages(self):
         registry = self.home / "packages.json"
@@ -176,9 +197,65 @@ class Resources:
     def on(self, event, handler):
         self.listeners.setdefault(event, []).append(handler)
 
-    def notify(self, event, **data):
-        for handler in self.listeners.get(event, ()):
+    def notify(self, event_name, **data):
+        for handler in self.listeners.get(event_name, ()):
             handler(data.copy())
+
+    def before_tool(self, call_id, action):
+        """Handlers may edit the input in place or return a blocking decision."""
+        for handler in tuple(self.listeners.get("tool_call", ())):
+            decision = handler({"type": "tool_call", "toolCallId": call_id,
+                                "toolName": action["name"], "input": action["args"]})
+            if decision is None:
+                continue
+            if not isinstance(decision, dict) or type(decision.get("block")) is not bool:
+                raise ValueError("Expected a tool_call decision with a boolean block")
+            if decision["block"]:
+                return str(decision.get("reason") or "Tool call blocked by extension")
+        return None
+
+    def after_tool(self, call_id, action, result):
+        """Compose text replacements before any observer or model sees the receipt."""
+        for handler in tuple(self.listeners.get("tool_result", ())):
+            field = "output" if result["ok"] else "error"
+            content = [{"type": "text", "text": str(result.get(field, ""))}]
+            update = handler({"type": "tool_result", "toolCallId": call_id, "toolName": action["name"],
+                              "input": action["args"], "isError": not result["ok"], "content": content})
+            if update is None or update == {}:
+                continue
+            if not isinstance(update, dict) or set(update) - {"content", "isError"}:
+                raise ValueError("Expected content or isError from tool_result")
+            blocks = update.get("content", content)
+            error = update.get("isError", not result["ok"])
+            if (type(error) is not bool or not isinstance(blocks, list)
+                    or not all(isinstance(b, dict) and b.get("type") == "text"
+                               and isinstance(b.get("text"), str) for b in blocks)):
+                raise ValueError("Expected text blocks and a boolean isError")
+            # Replaced text must not leak the original through another envelope field.
+            policy = (result.get("data") or {}).get("policy") if isinstance(result.get("data"), dict) else None
+            result = {"ok": not error, "error" if error else "output": "\n".join(b["text"] for b in blocks)}
+            if policy:
+                result["data"] = {"policy": policy}
+        return result
+
+    def slash_prompt(self, command, arguments):
+        if command in self.templates:
+            return self.expand(command, arguments)
+        if command.startswith("skill:") and command[6:] in self.skills:
+            _, path, body = self.skills[command[6:]]
+            return f"Use this skill for the request.\n\nSkill file: {path}\n{body}\n\nRequest: {arguments}"
+        return None
+
+    def list_commands(self):
+        names = {}
+        for source, entries in (("skill", self.skills), ("prompt", self.templates), ("extension", self.commands)):
+            for name, (description, *_) in entries.items():
+                key = "skill:" + name if source == "skill" else name
+                names[key] = {"name": key, "description": description, "source": source}
+                origin = self.command_sources.get((source, name))
+                if origin:
+                    names[key]["sourceInfo"] = origin.copy()
+        return list(names.values())
 
     def register_command(self, name, description, handler):
         if name in self.commands or not re.fullmatch(r"[a-z][a-z0-9-]*", name):

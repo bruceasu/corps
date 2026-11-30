@@ -33,6 +33,26 @@ python src/main.py --mode rpc --no-session --no-mcp
 
 `python src/main.py import-pi <文件.jsonl> --name <新会话>` 可读取 Pi v1 至 v3 会话的文本和分支。旧工具结果按观察资料保留，旧系统指令仅作为历史记录。图片原件留在原 Pi 会话中。
 
+### Python 扩展
+
+将下面的文件保存为 `.corps/extensions/confirm_write.py`，在该项目下运行 `python src/main.py --trust-project`。模型请求 `write-file` 时，扩展会在原有工具权限检查之前询问用户。
+
+```python
+def setup(api):
+    def check_write(event):
+        if event["toolName"] == "write-file":
+            allowed = api.ui.confirm("写入文件？", str(event["input"].get("path", "")))
+            return {"block": not allowed, "reason": "用户未确认写入"}
+
+    api.on("tool_call", check_write)
+```
+
+处理函数同步运行。多个 `tool_call` 按注册顺序处理，可以原地修改 `input`。处理函数报错会阻止本次调用。`tool_result` 可以返回 `{"content": [{"type": "text", "text": "..."}]}` 替换结果，后续处理函数、会话和模型收到替换后的文本。
+
+终端和 RPC 支持 `api.ui.confirm/select/input/editor/notify`。RPC 客户端在 `extension_ui_request` 中取得 `id`，通过相同 `id` 的 `extension_ui_response` 回复。超时、停止或断开连接会结束等待。Python SDK 用 `Agent(..., ui=display)` 提供界面回调；没有界面时，确认返回 `False`。SDK 的 `confirm` 回调仍负责原有的工具授权。
+
+RPC 的 `get_commands` 返回扩展命令、提示模板和 Skills，以及从文件加载的命令来源。将 `/名称 参数` 作为 `prompt` 的 `message` 即可使用。移植进度见 [FD-161](docs/features/FD-161/FD-161_CORPS_PI_OAUTH.md)。
+
 `corps` 采用自适应的循环推理机制来执行用户任务：
 
 1.  **计划阶段 (Planning)**:

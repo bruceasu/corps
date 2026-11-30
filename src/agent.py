@@ -1,11 +1,14 @@
 """Python entry point for a local Corps session and its events."""
 
 from pathlib import Path
+from contextlib import nullcontext
+from copy import deepcopy
 from threading import Lock
 from uuid import uuid4
 
 from _runtime.context import compact
 from _runtime.turn_control import TurnControl
+from extension_ui import use_extension_ui
 from knowledge import ProblemKnowledgeStore
 from orchestrator import DPEFOrchestrator
 from session import ChatSession, SessionManager
@@ -13,13 +16,14 @@ from session import ChatSession, SessionManager
 
 class Agent:
     def __init__(self, provider, model, *, session=None, session_manager=None, persist=True,
-                 knowledge_dir=None, confirm=None, emit=None, resources=None):
+                 knowledge_dir=None, confirm=None, emit=None, resources=None, ui=None):
         self.provider = provider
         self.model = model
         self.session = session or ChatSession("session-" + uuid4().hex[:12])
         self.session_manager = session_manager or SessionManager()
         self.persist = persist
         self.confirm = confirm
+        self.ui = ui
         self._emit = emit or (lambda event: None)
         self.orchestrator = DPEFOrchestrator(ProblemKnowledgeStore(
             knowledge_dir or Path.home() / ".config" / "corps" / "knowledge"))
@@ -41,12 +45,19 @@ class Agent:
             self.orchestrator.resources.notify(event["type"], event=event.copy())
 
     def on_action_started(self, action):
-        self.emit({"type": "tool_execution_start", "toolName": action["name"]})
+        self.emit({"type": "tool_execution_start", "toolName": action["name"],
+                   "toolCallId": action["toolCallId"], "args": deepcopy(action["args"])})
 
     def on_action_finished(self, action, result):
-        self.emit({"type": "tool_execution_end", "toolName": action["name"], "isError": not result["ok"]})
+        value = result.get("output" if result["ok"] else "error", "")
+        self.emit({"type": "tool_execution_end", "toolName": action["name"], "toolCallId": action["toolCallId"],
+                   "result": {"content": [{"type": "text", "text": str(value)}]}, "isError": not result["ok"]})
 
     def prompt(self, text, *, control=None):
+        with use_extension_ui(self.ui) if self.ui is not None else nullcontext():
+            return self._prompt(text, control)
+
+    def _prompt(self, text, control):
         if not isinstance(text, str) or not text.strip():
             raise ValueError("Provide a non-empty prompt")
         if not self._turn_lock.acquire(blocking=False):
@@ -55,6 +66,18 @@ class Agent:
         try:
             answer = ""
             while text and not self.control.stop.is_set():
+                resources = self.orchestrator.resources
+                if resources is not None and text.startswith("/") and text[1:].strip():
+                    name, *rest = text[1:].split(None, 1)
+                    args = rest[0] if rest else ""
+                    if name in resources.commands:
+                        value = resources.commands[name][1](args)
+                        answer = "" if value is None else str(value)
+                        text = self.control.take_next()
+                        continue
+                    expanded = resources.slash_prompt(name, args)
+                    if expanded is not None:
+                        text = expanded
                 self.emit({"type": "agent_start"})
                 row = self.session.add_message("user", text)
                 self.save()

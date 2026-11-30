@@ -342,12 +342,7 @@ class ChatCli(ChatCliCommandsMixin):
         command, arguments = parts[0], parts[1] if len(parts) > 1 else ""
         if command in self._builtin_commands or command in self.resources.commands:
             return None
-        if command in self.resources.templates:
-            return self.resources.expand(command, arguments)
-        if command.startswith("skill:") and command[6:] in self.resources.skills:
-            _, path, body = self.resources.skills[command[6:]]
-            return f"Use this skill for the request.\n\nSkill file: {path}\n{body}\n\nRequest: {arguments}"
-        return None
+        return self.resources.slash_prompt(command, arguments)
 
     def _build_startup_banner(self) -> list[str]:
         return [
@@ -384,8 +379,7 @@ class ChatCli(ChatCliCommandsMixin):
         def _(event):
             buffer = event.app.current_buffer
             
-            # If completion menu is visible, select the current completion
-            if buffer.complete_state:
+            if buffer.complete_state and buffer.complete_state.current_completion is not None:
                 buffer.apply_completion(buffer.complete_state.current_completion)
                 return
 

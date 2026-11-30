@@ -4,6 +4,7 @@ import re
 from enum import Enum
 from typing import Any, Dict, List, Optional, Set, Callable
 from pathlib import Path
+from uuid import uuid4
 
 from _runtime.context import compact, context_limits, estimated_tokens
 from _runtime.llm_runtime import (
@@ -130,27 +131,16 @@ class DPEFOrchestrator:
             if not action:
                 return strip_fence(response)
 
-            action_key = f"{action['name']}:{json.dumps(action.get('args', {}), sort_keys=True)}"
-            if action_key in self.action_history:
-                latest_feedback = "REPETITION ERROR: You are repeating an action. Try a different approach."
-                continue
-            self.action_history.add(action_key)
-
-            if observer and hasattr(observer, 'on_action_started'):
-                observer.on_action_started(action)
-            
             if control is not None and control.stop.is_set():
                 return CANCELLED
             try:
-                result = self._execute_action(action, provider, model, confirm_func)
+                result = self._perform_action(uuid4().hex, action, self.action_history, provider, model,
+                                              observer, confirm_func, control)
             except LlmInvocationError as error:
                 if error.kind == LlmErrorKind.CANCELLED:
                     return CANCELLED
                 raise
             
-            if observer and hasattr(observer, 'on_action_finished'):
-                observer.on_action_finished(action, result)
-
             session.add_message("assistant", f"[action] {action['action']} {action['name']}")
             feedback = str(result['output']) if result['ok'] else f"Error: {result['error']}"
             recorded = self.knowledge_store._bounded_redacted_text(self._untrusted_feedback(feedback), 4200)
@@ -328,7 +318,7 @@ class DPEFOrchestrator:
                     feedback = "Tool was skipped after cancellation."
                 else:
                     try:
-                        feedback = self._run_native_call(call, indexed, dispatched, provider, model, observer, confirm_func)
+                        feedback = self._run_native_call(call, indexed, dispatched, provider, model, observer, confirm_func, control)
                     except LlmInvocationError as error:
                         if error.kind != LlmErrorKind.CANCELLED:
                             raise
@@ -341,7 +331,7 @@ class DPEFOrchestrator:
                     checkpoint()
         raise RuntimeError("Agent tool loop did not terminate")
 
-    def _run_native_call(self, call, indexed, dispatched, provider, model, observer, confirm_func):
+    def _run_native_call(self, call, indexed, dispatched, provider, model, observer, confirm_func, control):
         if call.name != "dispatch_tool" or len(call.arguments)>32768:
             return "Error: invalid tool request"
         try:
@@ -350,18 +340,54 @@ class DPEFOrchestrator:
                     or not isinstance(action["action"], str) or not isinstance(action["name"], str)
                     or not isinstance(action["args"], dict) or (action["action"], action["name"]) not in indexed):
                 return "Error: choose an available tool or skill and supply its arguments"
-            identity = json.dumps(action, sort_keys=True, separators=(",", ":"), allow_nan=False)
         except (ValueError, TypeError, RecursionError):
             return "Error: invalid tool arguments"
-        if identity in dispatched:
-            return "This exact action was already attempted for the current request. Use its earlier result."
-        dispatched.add(identity)
-        if observer and hasattr(observer, "on_action_started"):
-            observer.on_action_started(action)
-        result = self._execute_action(action, provider, model, confirm_func)
-        if observer and hasattr(observer, "on_action_finished"):
-            observer.on_action_finished(action, result)
+        result = self._perform_action(call.id, action, dispatched, provider, model, observer, confirm_func, control)
         return str(result.get("output", "")) if result["ok"] else "Error: " + str(result.get("error", "tool failed"))
+
+    def _perform_action(self, call_id, action, attempted, provider, model, observer, confirm_func, control):
+        repeated = "This exact action was already attempted for the current request. Use its earlier result."
+        resources = getattr(self, "resources", None)
+        try:
+            original = json.dumps(action, sort_keys=True, allow_nan=False)
+        except (TypeError, ValueError, RecursionError):
+            return {"ok": False, "error": "Invalid tool arguments"}
+        if original in attempted:
+            return {"ok": False, "error": repeated}
+        attempted.add(original)
+        if observer and hasattr(observer, "on_action_started"):
+            observer.on_action_started({**action, "toolCallId": call_id})
+        try:
+            reason = None
+            if resources is not None:
+                reason = resources.before_tool(call_id, action)
+                effective = json.dumps(action, sort_keys=True, allow_nan=False)
+                if effective != original and len(effective.encode("utf-8")) > 32768:
+                    reason = "Modified tool arguments exceed the size limit"
+                elif original != effective and effective in attempted:
+                    reason = repeated
+                attempted.add(effective)
+        except Exception:
+            reason = "A tool_call extension failed. The tool was not run."
+        if control is not None and control.stop.is_set():
+            result = {"ok": False, "error": "Tool was skipped after cancellation."}
+        elif reason:
+            result = {"ok": False, "error": reason}
+        else:
+            try:
+                result = self._execute_action(action, provider, model, confirm_func)
+            except LlmInvocationError as error:
+                if error.kind != LlmErrorKind.CANCELLED:
+                    raise
+                result = {"ok": False, "error": "Tool was skipped after cancellation."}
+        if resources is not None:
+            try:
+                result = resources.after_tool(call_id, action, result)
+            except Exception:
+                result = {"ok": False, "error": "A tool_result extension failed. The tool result was withheld."}
+        if observer and hasattr(observer, "on_action_finished"):
+            observer.on_action_finished({**action, "toolCallId": call_id}, result)
+        return result
 
     def _update_checklist(self, response: str):
         self.checklist = []

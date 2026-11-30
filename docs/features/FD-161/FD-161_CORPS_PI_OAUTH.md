@@ -25,6 +25,9 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 
 ## 当前进度
 
+- 1.1、1.3 已接入本地 Python `tool_call` 和文本 `tool_result`。原生及轮换循环共用工具拦截、参数去重、既有权限检查与结果处理。终端、SDK 和 RPC 支持扩展对话框及通知；RPC 可发现并执行扩展命令、模板和 Skills，并显示文件来源。
+- 在隔离目录运行 `.venv/Scripts/python.exe -B -m unittest test_python_extensions test_native_agent_loop test_pi_runtime`，30 项通过。覆盖临时文件的允许写入、拒绝、取消、改参后去重、结果替换、真实终端输入和 RPC 子进程的超时、断线、过期响应。模型响应使用本地样例。扩展包清单、更多终端组件、其余 RPC 及各供应商的订阅验收仍待完成。
+
 - 已实现用户自有公开 OAuth 客户端的通用授权码和 PKCE 核心，支持外部浏览器、本机回调和手工回填地址。令牌绑定注册配置；Windows 使用当前用户的 DPAPI，其他系统要求可用的系统密钥环。服务专有协议另行适配。 [RFC 8252](https://www.rfc-editor.org/rfc/rfc8252.html) · [RFC 7636](https://www.rfc-editor.org/rfc/rfc7636.html) · [Windows DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)
 - 常规 CLI 已接入 `auth login/status/logout`，模型运行时对已登记的 HTTPS 兼容端点使用与注册配置匹配的令牌。刷新与本机注销通过跨进程锁协调。
 - `import-pi` 已接入 CLI。导入 Pi v1–v3 文本、分支和可定位的压缩摘要，历史系统文本留在本地记录，图片原件留在来源会话。完整双向格式仍待逐项核对。
