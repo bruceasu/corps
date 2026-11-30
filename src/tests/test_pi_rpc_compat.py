@@ -98,7 +98,7 @@ class RpcClient:
 
 
 @contextmanager
-def fixture_endpoint(read_paths=(), inspect_request=None):
+def fixture_endpoint(read_paths=(), inspect_request=None, *, deltas=None, usage=None, finish="stop"):
     # Both clients receive static SSE bytes from loopback; no provider SDK contacts a vendor.
     awaiting_abort = threading.Event()
     release = threading.Event()
@@ -155,13 +155,15 @@ def fixture_endpoint(read_paths=(), inspect_request=None):
                     if read_paths and ([m.get("tool_call_id") for m in results] != ["read_0", "read_1"] or
                                        "offline read succeeded" not in str(results[0].get("content"))):
                         text = "Missing tool results"
-                    chunk({"role": "assistant", "content": text})
+                    for fragment in deltas or [{"role": "assistant", "content": text}]:
+                        chunk(fragment)
                     if paused:
                         awaiting_abort.set()
                         release.wait(timeout=8)
-                    chunk({}, "stop")
-                self.wfile.write(b'data: {"id":"offline","object":"chat.completion.chunk","created":1,"model":"fixture",'
-                                 b'"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}\n\n')
+                    chunk({}, finish)
+                report = {"id": "offline", "object": "chat.completion.chunk", "created": 1, "model": "fixture",
+                          "choices": [], "usage": usage or {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}}
+                self.wfile.write(("data: " + json.dumps(report) + "\n\n").encode())
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -702,6 +704,20 @@ class LivePiRpcTest(unittest.TestCase):
                 calls = [p for p in batch["message"]["content"] if p["type"] == "toolCall"]
                 self.assertEqual([c["id"] for c in calls], ["read_0", "read_1"])
                 updates = [e["assistantMessageEvent"] for e in events if e["type"] == "message_update"]
+                tool_updates = [u for u in updates if u["type"].startswith("toolcall_")]
+                self.assertEqual([(u["type"], u["contentIndex"]) for u in tool_updates], [
+                    ("toolcall_start", 0), ("toolcall_delta", 0), ("toolcall_start", 1), ("toolcall_delta", 1),
+                    ("toolcall_end", 0), ("toolcall_end", 1)])
+                for update in tool_updates:
+                    call = calls[update["contentIndex"]]
+                    self.assertNotIn("partial", update)
+                    if update["type"] == "toolcall_start":
+                        self.assertEqual((update["id"], update["toolName"]), (call["id"], call["name"]))
+                    elif update["type"] == "toolcall_delta":
+                        self.assertEqual(json.loads(update["delta"]), call["arguments"])
+                last_execution = max(i for i, e in enumerate(events) if e["type"] == "tool_execution_end")
+                first_receipt = next(i for i, e in enumerate(events) if e["type"] == "message_start" and e["message"]["role"] == "toolResult")
+                self.assertLess(last_execution, first_receipt)
                 self.assertEqual([u["toolCall"] for u in updates if u["type"] == "toolcall_end"], calls)
                 self.assertEqual(final["message"]["stopReason"], "stop")
                 self.assertEqual(final["message"]["content"][0]["text"], "hello")
@@ -784,6 +800,52 @@ class LivePiRpcTest(unittest.TestCase):
                 self.assertEqual([r["toolCallId"] for r in turns[0]["toolResults"]], starts)
                 self.assertEqual(turns[1]["toolResults"], [])
 
+    def test_thinking_and_text_blocks_report_provider_usage_and_cost(self):
+        with ExitStack() as stack:
+            fragments = [{"role": "assistant", "reasoning_content": "plan "}, {"reasoning_content": "B"},
+                         {"content": "hel"}, {"content": "lo"}]
+            usage = {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14,
+                     "prompt_tokens_details": {"cached_tokens": 3, "cache_write_tokens": 2},
+                     "completion_tokens_details": {"reasoning_tokens": 2}}
+            url, _, _ = stack.enter_context(fixture_endpoint(deltas=fragments, usage=usage))
+            rates = {"input": 1, "output": 2, "cacheRead": 0.5, "cacheWrite": 3}
+            model = {"id": "thinker", "reasoning": True, "cost": {**rates, "tiers": [{**rates, "inputTokensAbove": 9, "output": 4}]}}
+            observed = []
+            for client in self.clients(stack, url, extra_models=[model]):
+                self.assertTrue(client.request("set_model", provider="fixture-provider", modelId="thinker")["success"])
+                client.send("prompt", message="Explain the fixture")
+                events = client.until_settled()
+                updates = []
+                for event in events:
+                    if event["type"] == "message_update":
+                        self.assertEqual(set(event), {"type", "usage", "assistantMessageEvent"})
+                        updates.append(event["assistantMessageEvent"])
+                final = next(e["message"] for e in events if e["type"] == "turn_end")
+                self.assertIsInstance(final.pop("timestamp"), int)
+                observed.append((updates, final))
+            self.assertEqual(observed[0], observed[1])
+            updates, final = observed[0]
+            self.assertEqual([(u["type"], u["contentIndex"]) for u in updates], [
+                ("thinking_start", 0), ("thinking_delta", 0), ("thinking_delta", 0),
+                ("text_start", 1), ("text_delta", 1), ("text_delta", 1), ("thinking_end", 0), ("text_end", 1)])
+            self.assertEqual([u["content"] for u in updates[-2:]], ["plan B", "hello"])
+            self.assertEqual((final["responseId"], final["responseModel"], final["rawStopReason"]), ("offline", "fixture", "stop"))
+            self.assertEqual([final["usage"][k] for k in ("input", "output", "cacheRead", "cacheWrite", "reasoning", "totalTokens")],
+                             [5, 4, 3, 2, 2, 14])
+            self.assertAlmostEqual(final["usage"]["cost"]["total"], 28.5 / 1_000_000)
+
+    def test_length_stop_keeps_received_text(self):
+        with ExitStack() as stack:
+            url, _, _ = stack.enter_context(fixture_endpoint(finish="length"))
+            for client in self.clients(stack, url, settings={"compaction": {"enabled": False}}):
+                client.send("prompt", message="Short fixture")
+                events = client.until_settled()
+                ended = [e["message"] for e in events if e["type"] == "turn_end"]
+                self.assertEqual(len(ended), 1)
+                self.assertEqual((ended[0]["stopReason"], ended[0]["rawStopReason"]), ("length", "length"))
+                self.assertEqual(ended[0]["content"], [{"type": "text", "text": "hello"}])
+                self.assertEqual(client.request("get_last_assistant_text")["data"]["text"], "hello")
+
     def test_same_client_observes_stream_and_can_abort_next_turn(self):
         with ExitStack() as stack:
             url, paused, release = stack.enter_context(fixture_endpoint())
@@ -803,8 +865,15 @@ class LivePiRpcTest(unittest.TestCase):
                             self.assertTrue(record["success"], record)
                             abort_response |= record["command"] == "abort"
                         elif kind == "message_update":
-                            if record["assistantMessageEvent"]["type"] == "text_delta":
-                                lifecycle.append("text")
+                            self.assertEqual(set(record), {"type", "usage", "assistantMessageEvent"})
+                            update = record["assistantMessageEvent"]
+                            self.assertNotIn("partial", update)
+                            self.assertEqual(update["contentIndex"], 0)
+                            lifecycle.append(update["type"])
+                            if update["type"] == "text_end":
+                                self.assertEqual(update["content"], "hello")
+                            if update["type"] == "text_delta":
+                                self.assertEqual(update["delta"], "hello")
                                 if abort:
                                     self.assertTrue(paused.wait(timeout=3))
                                     client.send("abort")
@@ -814,13 +883,23 @@ class LivePiRpcTest(unittest.TestCase):
                             role = record["message"]["role"]
                             if role in ("user", "assistant"):
                                 lifecycle.append((kind, role))
-                                if abort and kind == "message_end" and role == "assistant":
-                                    self.assertEqual(record["message"].get("stopReason"), "aborted")
+                                if kind == "message_end" and role == "assistant":
+                                    message = record["message"]
+                                    self.assertEqual(message["stopReason"], "aborted" if abort else "stop")
+                                    self.assertEqual(message["content"], [{"type": "text", "text": "hello"}])
+                                    self.assertEqual(message["responseId"], "offline")
+                                    if abort:
+                                        self.assertEqual(message["errorMessage"], "Request was aborted")
+                                    else:
+                                        self.assertEqual(message["usage"]["totalTokens"], 6)
                         elif kind in ("agent_start", "turn_start", "turn_end", "agent_end", "agent_settled"):
                             lifecycle.append(kind)
                             settled = kind == "agent_settled"
+                            if settled:
+                                self.assertEqual(record, {"type": "agent_settled"})
                         if kind == "response" and record["command"] == "get_state":
                             release.set()
                     self.assertEqual(lifecycle, ["agent_start", "turn_start", ("message_start", "user"),
-                                     ("message_end", "user"), ("message_start", "assistant"), "text",
+                                     ("message_end", "user"), ("message_start", "assistant"), "text_start", "text_delta", "text_end",
                                      ("message_end", "assistant"), "turn_end", "agent_end", "agent_settled"])
+                    self.assertEqual(client.request("get_last_assistant_text")["data"]["text"], "hello")

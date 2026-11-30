@@ -149,6 +149,30 @@ class PiRuntimeTest(unittest.TestCase):
                 ends = [r["success"] for r in events if r["type"] == "auto_retry_end"]
                 self.assertEqual(ends, [False] if expected > 1 else [])
 
+    def test_context_retry_starts_a_fresh_stream_after_truncation(self):
+        from agent import Agent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            events = []
+            agent = Agent("openai", "fixture", knowledge_dir=Path(tmp) / "knowledge",
+                          session_manager=SessionManager(Path(tmp) / "sessions"), emit=events.append)
+            replies = iter([("first", "length"), ("second", "stop")])
+
+            def reply(request, *, on_delta, on_stream_info, **_):
+                text, reason = next(replies)
+                on_stream_info(rawStopReason=reason, responseId=text)
+                on_delta("text", text)
+                return LlmResult(text, "openai", "fixture", 1, reason)
+
+            control = agent.new_control()
+            control.auto_compact = True
+            with patch("orchestrator.compact", return_value=True) as compact, patch("orchestrator.invoke_llm", side_effect=reply):
+                self.assertEqual(agent.prompt("go", control=control), "second")
+            compact.assert_called_once()
+            ended = [e["message"] for e in events if e["type"] == "turn_end"]
+            self.assertEqual([(m["stopReason"], m["responseId"], m["content"][0]["text"]) for m in ended],
+                             [("length", "first", "first"), ("stop", "second", "second")])
+
     def test_cancel_during_tool_batch_records_skipped_call_without_running_it(self):
         from agent import Agent
 
@@ -175,6 +199,8 @@ class PiRuntimeTest(unittest.TestCase):
             self.assertEqual([(r["toolCallId"], r["isError"]) for r in turns[0]["toolResults"]],
                              [("call_0", False), ("call_1", True)])
             self.assertIn("skipped", turns[0]["toolResults"][1]["content"][0]["text"])
+            lifecycle = [(e["type"], e.get("isError")) for e in events if e.get("toolCallId") == "call_1"]
+            self.assertEqual(lifecycle, [("tool_execution_start", None), ("tool_execution_end", True)])
             self.assertEqual([event["type"] for event in events[-3:]], ["turn_end", "agent_end", "agent_settled"])
             restored = agent.session_manager.load_session(agent.session.name)
             self.assertEqual([row.tool_call_id for row in restored.messages if row.role == "tool"], ["call_0", "call_1"])

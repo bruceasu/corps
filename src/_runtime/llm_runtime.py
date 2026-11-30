@@ -195,13 +195,25 @@ def _request_headers(response: Any) -> str:
 def _usage_dict(usage: Any) -> Dict[str, int]:
     if usage is None:
         return {}
+    def field(obj, key):
+        return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
     values: Dict[str, int] = {}
     for source, target in (("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens"), ("total_tokens", "total_tokens")):
-        value = getattr(usage, source, None)
-        if value is None and isinstance(usage, dict):
-            value = usage.get(source)
-        if isinstance(value, int):
+        value = field(usage, source)
+        if type(value) is int and value >= 0:
             values[target] = value
+    details = field(usage, "prompt_tokens_details")
+    cached = field(details, "cached_tokens")
+    if cached is None:
+        cached = field(usage, "prompt_cache_hit_tokens")
+    if cached is None:
+        cached = field(usage, "cached_tokens")
+    for target, value in (("cache_read_input_tokens", cached), ("cache_creation_input_tokens", field(details, "cache_write_tokens")),
+                          ("reasoning_tokens", field(field(usage, "completion_tokens_details"), "reasoning_tokens"))):
+        if type(value) is int and value >= 0:
+            values[target] = value
+    if "input_tokens" in values:
+        values["input_tokens"] = max(0, values["input_tokens"] - values.get("cache_read_input_tokens", 0) - values.get("cache_creation_input_tokens", 0))
     return values
 
 
@@ -475,6 +487,7 @@ def _generate_single_response(
     native_messages: Optional[List[LlmMessage]] = None,
     native_tools: tuple[Dict[str, Any], ...] = (),
     on_delta=None,
+    on_stream_info=None,
     cancelled=None,
     generation=None,
 ) -> ProviderResponse:
@@ -567,7 +580,7 @@ def _generate_single_response(
         if provider_name == "openai" and base_url.rstrip("/") == "https://api.openai.com/v1":
             create_args["stream_options"] = {"include_usage": True}
         stream = client.chat.completions.create(**create_args, stream=True)
-        return _read_native_stream(stream, provider_name, selected_model, on_delta, cancelled)
+        return _read_native_stream(stream, provider_name, selected_model, on_delta, cancelled, on_stream_info)
     response = client.chat.completions.create(**create_args)
     choice = response.choices[0] if response.choices else None
     calls = () if choice is None or native_messages is None else tuple(
@@ -585,7 +598,7 @@ def _generate_single_response(
     )
 
 
-def _read_native_stream(stream, provider, model, on_delta, cancelled):
+def _read_native_stream(stream, provider, model, on_delta, cancelled, on_stream_info=None):
     text = []
     calls = {}
     usage = {}
@@ -593,16 +606,28 @@ def _read_native_stream(stream, provider, model, on_delta, cancelled):
     text_size = 0
     reasoning_parts = []
     reasoning_size = 0
+    response_id = None
+    response_model = None
     try:
         for chunk in stream:
             if cancelled and cancelled():
                 raise LlmInvocationError("Turn cancelled", LlmErrorKind.CANCELLED)
-            usage = _usage_dict(getattr(chunk, "usage", None)) or usage
-            if not chunk.choices:
+            choice = chunk.choices[0] if chunk.choices else None
+            reported = _usage_dict(getattr(chunk, "usage", None) or getattr(choice, "usage", None))
+            info = {}
+            if reported:
+                usage.update(reported)
+                info["usage"] = usage
+            if response_id is None and getattr(chunk, "id", None):
+                response_id = info["responseId"] = chunk.id
+            if response_model is None and getattr(chunk, "model", None) and chunk.model != model:
+                response_model = info["responseModel"] = chunk.model
+            if choice is not None and choice.finish_reason:
+                finish = info["rawStopReason"] = choice.finish_reason
+            if info and on_stream_info:
+                on_stream_info(**info)
+            if choice is None:
                 continue
-            choice = chunk.choices[0]
-            if choice.finish_reason:
-                finish = choice.finish_reason
             delta = choice.delta
             if delta.content:
                 text_size += len(delta.content)
@@ -657,7 +682,7 @@ def check_cancelled(cancelled):
         raise LlmInvocationError("Turn cancelled", LlmErrorKind.CANCELLED)
 
 
-def invoke_llm(request: LlmRequest, *, on_delta=None, cancelled=None) -> LlmResult:
+def invoke_llm(request: LlmRequest, *, on_delta=None, cancelled=None, on_stream_info=None) -> LlmResult:
     """Invoke one provider through the normalized runtime seam.
 
     Explicit requests stay on their requested provider. The caller must opt
@@ -698,6 +723,8 @@ def invoke_llm(request: LlmRequest, *, on_delta=None, cancelled=None) -> LlmResu
                     "native_messages": request.messages, "native_tools": request.native_tools}
                 if streaming:
                     native.update(on_delta=on_delta, cancelled=cancelled)
+                    if on_stream_info is not None:
+                        native["on_stream_info"] = on_stream_info
                 if (request.profile.temperature or request.profile.max_output_tokens is not None
                         or request.profile.reasoning is not None or request.profile.managed_retries):
                     native["generation"] = request.profile

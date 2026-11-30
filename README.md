@@ -47,6 +47,10 @@ RPC 客户端可发送 `{"type":"bash","id":"check","command":"pwd"}`，命令�
 
 ### RPC 图片、会话控制与重试
 
+读取流式回复时，按 `assistantMessageEvent.contentIndex` 拼接每个区块的增量。文字区块依次发送 `text_start`、`text_delta` 和 `text_end`，模型返回的推理区块使用相应的 `thinking_*` 事件。每条 `message_update` 附带当前用量，配置了费率的模型同时给出估算费用。取消时，`message_end` 保留已收到的文字，并标记 `stopReason: "aborted"`。
+
+一个回复可包含多个工具调用。`toolcall_start` 提供调用 ID 和工具名称，`toolcall_end` 提供已解析的参数。corps 按顺序执行工具。整批处理完毕后，每个 `toolResult` 以原调用 ID 关联，按声明顺序发送。被取消或跳过的调用也会返回错误回执。
+
 `get_state` 在模型生成和压缩期间均可查询。`isStreaming` 和 `isCompacting` 分别反映当前回合和压缩操作。`pendingMessageCount` 是尚未取出的插话与后续消息总数，`messageCount` 对应当前分支压缩后 `get_messages` 可见的消息。返回值还包括两个队列的处理模式和自动压缩开关。会话设置了显示名称后，响应才包含 `sessionName`。
 
 `get_available_models` 根据本机供应商配置、API Key 或匹配的 OAuth 登录列出模型。内置目录随程序提供，包含 Pi 1.0.2 固定版本的 91 个聊天模型。查询会返回名称、输入类型、推理能力、上下文上限、最大输出量及目录费率。`api` 和 `baseUrl` 对应 corps 的连接方式，OpenAI 使用 Chat Completions，Google 在 corps 中的供应商名是 `gemini`。正在使用且缺乏目录资料的本地模型只返回已知字段。

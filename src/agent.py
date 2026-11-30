@@ -1,14 +1,13 @@
 """Python entry point for a local Corps session and its events."""
 
-import json
 from pathlib import Path
 from contextlib import nullcontext
 from copy import deepcopy
-from time import time_ns
 from threading import Lock
 from uuid import uuid4
 
 from _runtime.context import compact
+from _runtime.assistant_events import AssistantEvents
 from _runtime.llm_runtime import LlmInvocationError
 from _runtime.model_catalog import effective_thinking, thinking_efforts
 from _runtime.turn_control import TurnControl
@@ -77,28 +76,15 @@ class Agent:
                    "result": {"content": [{"type": "text", "text": str(value)}]}, "isError": not result["ok"]})
 
     def _start_assistant(self):
-        self._assistant = {"role": "assistant", "content": [], "provider": self.provider, "model": self.model,
-                           "timestamp": time_ns() // 1_000_000, "stopReason": "pending"}
-        self.emit({"type": "message_start", "message": self._assistant.copy()})
+        self._assistant = AssistantEvents(self.provider, self.model, self.control.reasoning, self.emit)
+
+    def on_stream_info(self, **fields):
+        self._assistant.metadata(**fields)
 
     def on_tool_batch(self, row, batch):
-        content = [{"type": "text", "text": row.content}] if row.content else []
-        for call, action, _ in batch:
-            block = {"type": "toolCall", "id": call.id, "name": action["name"] if action else call.name,
-                     "arguments": deepcopy(action["args"]) if action else {}}
-            # The provider streams dispatch_tool. Its public tool name becomes known after validation.
-            for phase, part in (("start", {**block, "arguments": {}}), ("delta", block), ("end", block)):
-                partial = {**self._assistant, "content": [*content, part]}
-                update = {"type": "toolcall_" + phase, "contentIndex": len(content), "partial": partial}
-                if phase == "delta":
-                    update["delta"] = json.dumps(block["arguments"], ensure_ascii=False, allow_nan=False)
-                elif phase == "end":
-                    update["toolCall"] = block
-                self.emit({"type": "message_update", "message": partial, "assistantMessageEvent": update})
-            content.append(block)
-        self._assistant = {**self._assistant, "content": content, "stopReason": "toolUse"}
-        self._messages.append(self._assistant)
-        self._finish_assistant(self._assistant)
+        calls = [{"type": "toolCall", "id": call.id, "name": action["name"] if action else call.name,
+                  "arguments": deepcopy(action["args"]) if action else {}} for call, action, _ in batch]
+        self._finish_assistant("toolUse", answer=row.content, calls=calls)
         self._receipts = []
 
     def on_tool_receipt(self, row, name, result):
@@ -107,13 +93,14 @@ class Agent:
                    "content": [{"type": "text", "text": str(value)}], "isError": not result["ok"],
                    "timestamp": message_timestamp(row)}
         self._receipts.append(receipt)
-        self._messages.append(receipt)
-        self.emit({"type": "message_start", "message": receipt})
-        self.emit({"type": "message_end", "message": receipt})
 
     def on_tool_turn_end(self):
-        self.emit({"type": "turn_end", "message": self._assistant, "toolResults": self._receipts})
-        self._assistant = None
+        assistant = self._messages[-1]
+        for receipt in self._receipts:
+            self._messages.append(receipt)
+            self.emit({"type": "message_start", "message": receipt})
+            self.emit({"type": "message_end", "message": receipt})
+        self.emit({"type": "turn_end", "message": assistant, "toolResults": self._receipts})
 
     def on_continuation(self, steering):
         self.emit({"type": "turn_start"})
@@ -126,16 +113,28 @@ class Agent:
 
     def _end_failed_response(self, reason):
         if self._assistant is not None:
-            message = {**self._assistant, "stopReason": "error", "errorMessage": reason}
-            self._messages.append(message)
-            self.emit({"type": "message_end", "message": message})
+            message = self._finish_assistant("error", error=reason)
             self.emit({"type": "turn_end", "message": message, "toolResults": []})
-            self._assistant = None
 
-    def _finish_assistant(self, message):
+    def on_context_retry(self, overflow):
+        if overflow:
+            self._end_failed_response("context_overflow")
+        else:
+            message = self._finish_assistant("length")
+            self.emit({"type": "turn_end", "message": message, "toolResults": []})
+        self.on_continuation([])
+
+    def _finish_assistant(self, reason, *, save_usage=None, **fields):
+        message = self._assistant.finish(reason, **fields)
+        if save_usage is not None:
+            self.session.add_message("assistant", AssistantEvents.text(message["content"]), usage=save_usage)
+            self.save()
+        self._assistant = None
+        self._messages.append(message)
         self.emit({"type": "message_end", "message": message})
         if self._retry_end and self._retry_end["success"]:
             self._emit_retry_end()
+        return message
 
     def _emit_retry_end(self):
         if self._retry_end:
@@ -201,12 +200,15 @@ class Agent:
                     observer=self, confirm_func=self.confirm, checkpoint=self.save, control=self.control,
                     on_delta=self._on_delta, final_usage=usage)
                 if self._assistant is not None:
-                    self.session.add_message("assistant", answer, usage=usage)
-                    self.save()
-                    message = {**self._assistant, "content": [{"type": "text", "text": answer}] if answer else [],
-                               "stopReason": "aborted" if self.control.stop.is_set() else "stop"}
-                    self._messages.append(message)
-                    self._finish_assistant(message)
+                    raw = self._assistant.message.get("rawStopReason")
+                    if self.control.stop.is_set():
+                        message = self._finish_assistant("aborted", save_usage=usage, error="Request was aborted")
+                    elif raw == "length":
+                        message = self._finish_assistant("length", save_usage=usage)
+                    elif raw and raw not in ("stop", "end", "tool_calls", "function_call"):
+                        message = self._finish_assistant("error", save_usage=usage, error=f"Provider finish_reason: {raw}")
+                    else:
+                        message = self._finish_assistant("stop", save_usage=usage, answer=answer)
                     self.emit({"type": "turn_end", "message": message, "toolResults": []})
                 if not self._run_ended:
                     self.emit({"type": "agent_end", "messages": self._messages, "willRetry": False})
@@ -235,8 +237,7 @@ class Agent:
         if kind == "notice":
             self.emit({"type": "notice", "message": text})
         else:
-            self.emit({"type": "message_update", "assistantMessageEvent": {
-                "type": kind + "_delta", "contentIndex": 0, "delta": text}})
+            self._assistant.delta(kind, text)
 
     def new_control(self):
         return TurnControl(steering_mode=self.steering_mode, followup_mode=self.followup_mode,

@@ -44,6 +44,11 @@ def json_writer(out):
     lock = Lock()
 
     def send(record):
+        if record["type"] == "message_update":
+            update = {k: v for k, v in record["assistantMessageEvent"].items() if k != "partial"}
+            record = {"type": "message_update", "usage": record["usage"], "assistantMessageEvent": update}
+        elif record["type"] == "agent_settled" and not record.get("drafts"):
+            record = {k: v for k, v in record.items() if k != "drafts"}
         line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
         with lock:
             if hasattr(out, "buffer"):

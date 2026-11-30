@@ -251,6 +251,8 @@ class DPEFOrchestrator:
             options["cancelled"] = control.stop.is_set
         if on_delta is not None:
             options["on_delta"] = on_delta
+            if hasattr(observer, "on_stream_info"):
+                options["on_stream_info"] = observer.on_stream_info
         limit, keep = context_limits()
         auto_compact = auto_compaction_enabled(control.auto_compact if control else None)
         profile = GenerationProfile(reasoning=control.reasoning if control is not None else None,
@@ -286,16 +288,18 @@ class DPEFOrchestrator:
             except LlmInvocationError as error:
                 if error.kind == LlmErrorKind.CANCELLED:
                     return CANCELLED
-                if error.kind != LlmErrorKind.CONTEXT_OVERFLOW or recovered_overflow:
+                if error.kind != LlmErrorKind.CONTEXT_OVERFLOW or recovered_overflow or not auto_compact:
                     raise
                 result = None
-            if not recovered_overflow and (result is None or result.finish_reason == "length" and not result.tool_calls):
+            if auto_compact and not recovered_overflow and (result is None or result.finish_reason == "length" and not result.tool_calls):
                 recovered_overflow = True
                 try:
                     if compact(session, provider, model, keep=max(1, keep // 2), cancelled=options.get("cancelled")):
                         messages = [LlmMessage("system", rules), *self._native_history(session, provider)]
                         if checkpoint:
                             checkpoint()
+                        if hasattr(observer, "on_context_retry"):
+                            observer.on_context_retry(result is None)
                         if on_delta:
                             on_delta("notice", "Context compacted. Retrying the model response once.")
                         result = self._native_response(LlmRequest(provider, model, messages, profile=profile,
@@ -336,12 +340,9 @@ class DPEFOrchestrator:
             if hasattr(observer, "on_tool_batch"):
                 observer.on_tool_batch(row, batch)
             for call, action, error in batch:
-                if control is not None and control.stop.is_set():
-                    outcome = {"ok": False, "error": "Tool was skipped after cancellation."}
-                elif error:
-                    outcome = {"ok": False, "error": error}
-                else:
-                    outcome = self._perform_action(call.id, action, dispatched, provider, model, observer, confirm_func, control)
+                public_action = action or {"name": call.name, "args": {}}
+                outcome = self._perform_action(call.id, public_action, dispatched, provider, model, observer,
+                                               confirm_func, control, skip=error)
                 feedback = str(outcome.get("output", "")) if outcome["ok"] else "Error: " + str(outcome["error"])
                 observation = self._untrusted_feedback(feedback)
                 messages.append(LlmMessage("tool", observation, tool_call_id=call.id))
@@ -385,6 +386,8 @@ class DPEFOrchestrator:
                 continue
             if attempt:
                 notify({"type": "auto_retry_end", "success": True, "attempt": attempt})
+            if result.usage and hasattr(observer, "on_stream_info"):
+                observer.on_stream_info(usage=result.usage)
             return result
 
     def _native_action(self, call, indexed):
@@ -401,7 +404,20 @@ class DPEFOrchestrator:
             return None, "invalid tool arguments"
         return action, None
 
-    def _perform_action(self, call_id, action, attempted, provider, model, observer, confirm_func, control):
+    def _perform_action(self, call_id, action, attempted, provider, model, observer, confirm_func, control, skip=None):
+        if observer and hasattr(observer, "on_action_started"):
+            observer.on_action_started({**action, "toolCallId": call_id})
+        if control is not None and control.stop.is_set():
+            skip = "Tool was skipped after cancellation."
+        if skip:
+            result = {"ok": False, "error": skip}
+        else:
+            result = self._action_result(call_id, action, attempted, provider, model, confirm_func, control)
+        if observer and hasattr(observer, "on_action_finished"):
+            observer.on_action_finished({**action, "toolCallId": call_id}, result)
+        return result
+
+    def _action_result(self, call_id, action, attempted, provider, model, confirm_func, control):
         repeated = "This exact action was already attempted for the current request. Use its earlier result."
         resources = getattr(self, "resources", None)
         try:
@@ -411,8 +427,6 @@ class DPEFOrchestrator:
         if original in attempted:
             return {"ok": False, "error": repeated}
         attempted.add(original)
-        if observer and hasattr(observer, "on_action_started"):
-            observer.on_action_started({**action, "toolCallId": call_id})
         try:
             reason = None
             if resources is not None:
@@ -441,8 +455,6 @@ class DPEFOrchestrator:
                 result = resources.after_tool(call_id, action, result)
             except Exception:
                 result = {"ok": False, "error": "A tool_result extension failed. The tool result was withheld."}
-        if observer and hasattr(observer, "on_action_finished"):
-            observer.on_action_finished({**action, "toolCallId": call_id}, result)
         return result
 
     def _update_checklist(self, response: str):
