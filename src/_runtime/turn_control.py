@@ -72,6 +72,11 @@ class TurnControl:
             self._followups.clear()
             return messages
 
+    @property
+    def pending_count(self):
+        with self._lock:
+            return len(self._steering) + len(self._followups)
+
     def recover(self, *, close=False):
         queues = self.clear_queues(close=close)
         return queues["steering"] + queues["followUp"]

@@ -82,6 +82,7 @@ class ChatSession:
         self.head: Optional[str] = None
         self._saved_path = None
         self._saved_digest = None
+        self.compacting = False
 
     @property
     def messages(self) -> List[ChatMessage]:
@@ -133,14 +134,18 @@ class ChatSession:
         return ChatSession.from_dict({"name": name, "cwd": self.cwd, "head": self.head,
                                       "entries": [row.to_dict() for row in self.messages]})
 
-    def context(self):
+    def context(self, *, include_excluded=False):
         branch = self.messages
         summary = next((row for row in reversed(branch) if row.role == "compaction"), None)
         if summary is None:
-            return None, [row for row in branch if not row.excluded]
+            return None, [row for row in branch if include_excluded or not row.excluded]
         cut = next(index for index, row in enumerate(branch) if row.id == summary.first_kept)
         return summary, [row for index, row in enumerate(branch)
-                         if not row.excluded and (row.role == "system" or index >= cut and row.role != "compaction")]
+                         if (include_excluded or not row.excluded) and (row.role == "system" or index >= cut and row.role != "compaction")]
+
+    def visible_messages(self):
+        summary, kept = self.context(include_excluded=True)
+        return ([summary] if summary else []) + [row for row in kept if row.role != "note"]
 
     def to_transcript(self) -> str:
         transcript = []
@@ -154,7 +159,7 @@ class ChatSession:
         return self
 
     def latest_setting(self, kind):
-        rows = self.entries.values() if kind == "session_info" else self.messages
+        rows = tuple(self.entries.values()) if kind == "session_info" else self.messages
         return next((row.pi_fields for row in reversed(rows) if row.role == "note"
                      and row.pi_fields.get("setting") == kind), {})
 

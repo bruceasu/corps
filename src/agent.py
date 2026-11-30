@@ -34,9 +34,15 @@ class Agent:
             knowledge_dir or Path.home() / ".config" / "corps" / "knowledge"))
         self.orchestrator.resources = resources
         self.control = None
-        self.steering_mode = "one-at-a-time"
-        self.followup_mode = "one-at-a-time"
-        self.auto_compact = None
+        settings = getattr(resources, "settings", {})
+        self.steering_mode = settings.get("steeringMode", "one-at-a-time")
+        self.followup_mode = settings.get("followUpMode", "one-at-a-time")
+        if any(mode not in ("one-at-a-time", "all") for mode in (self.steering_mode, self.followup_mode)):
+            raise ValueError("Invalid steeringMode or followUpMode")
+        compaction = settings.get("compaction", {})
+        if not isinstance(compaction, dict) or "enabled" in compaction and type(compaction["enabled"]) is not bool:
+            raise ValueError("Invalid compaction settings")
+        self.auto_compact = compaction.get("enabled")
         saved_level = self.session.latest_setting("thinking_level_change").get("thinkingLevel")
         self.reasoning = effective_thinking(thinking_efforts(provider, model), saved_level)
         retry = getattr(resources, "settings", {}).get("retry", {})

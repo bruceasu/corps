@@ -1,8 +1,11 @@
 """User-owned OpenAI-compatible endpoint and model declarations."""
 
 import json
+import math
 import os
 import re
+import time
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -11,6 +14,26 @@ API_KEYS = {
     "openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY",
     "deepseek": "DEEPSEEK_API_KEY", "groq": "GROQ_API_KEY", "ollama": "OLLAMA_API_KEY",
 }
+
+CHAT_ENDPOINTS = {
+    "openai": ("https://api.openai.com/v1", "gpt-4o"),
+    "groq": ("https://api.groq.com/openai/v1", "mixtral-8x7b-32768"),
+    "deepseek": ("https://api.deepseek.com/v1", "deepseek-chat"),
+    "ollama": ("http://localhost:11434/v1", "qwen2.5:7b"),
+}
+
+
+def chat_base_url(provider):
+    base = os.getenv(provider.upper() + "_BASE_URL", CHAT_ENDPOINTS[provider][0])
+    return base + "/v1" if provider == "ollama" and base.endswith(":11434") else base
+
+
+@lru_cache(maxsize=1)
+def builtin_models():
+    """Chat entries for the native providers from Pi 1.0.2's pinned catalog (see FD-161)."""
+    path = Path(__file__).with_name("pi_chat_models.json")
+    catalog = json.loads(path.read_text(encoding="utf-8"))
+    return {provider: {m["id"]: m for m in rows} for provider, rows in catalog.items()}
 
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 # Reasoning levels from Pi's pinned model catalog. The OpenAI adapter maps off to "none".
@@ -61,18 +84,100 @@ def effective_thinking(efforts, level):
     return next(k for k in (*THINKING_LEVELS[index:], *reversed(THINKING_LEVELS[:index])) if k in efforts)
 
 
-def rpc_models(rotator, selected):
-    rows = list_models(rotator)
+def rpc_model(provider, model):
+    """Public model description. Credential lookup belongs to the transport."""
+    info = {"provider": provider, "id": model, "name": model}
+    if provider in API_KEYS:
+        spec = builtin_models().get(provider, {}).get(model)
+        if spec:
+            info.update(type="chat", **spec)
+        if provider in CHAT_ENDPOINTS:
+            base = chat_base_url(provider)
+            parsed = urlsplit(base)
+            if parsed.hostname and not (parsed.username or parsed.password or parsed.query or parsed.fragment):
+                info["baseUrl"] = base
+            info["api"] = "openai-completions"
+        elif provider == "gemini":
+            info.update(api="google-generative-ai", baseUrl="https://generativelanguage.googleapis.com/v1beta")
+        elif provider == "anthropic":
+            info.update(api="anthropic-messages", baseUrl="https://api.anthropic.com")
+        return info
+    configured = configured_providers()
+    if provider not in configured:
+        return info
+    base, _, model_ids, _ = endpoint(provider, configured)
+    if model not in model_ids:
+        info.update(api="openai-completions", baseUrl=base)
+        return info
+    definition = next((m for m in configured[provider].get("models", []) if isinstance(m, dict) and m["id"] == model), {})
+    return _custom_rpc_model(provider, model, definition, base)
+
+
+def _public_cost(definition):
+    keys = ("input", "output", "cacheRead", "cacheWrite")
+    def rates(record):
+        if isinstance(record, dict) and all(type(record.get(k)) in (int, float) and record[k] >= 0
+                and (type(record[k]) is int or math.isfinite(record[k])) for k in keys):
+            return {k: record[k] for k in keys}
+        raise ValueError("Model cost needs four nonnegative finite rates")
+    cost = definition.get("cost", dict.fromkeys(keys, 0))
+    result = rates(cost)
+    if "tiers" in cost:
+        if not isinstance(cost["tiers"], list):
+            raise ValueError("Model pricing tiers must be an array")
+        result["tiers"] = []
+        for tier in cost["tiers"]:
+            prices = rates(tier)
+            if type(tier.get("inputTokensAbove")) is not int or tier["inputTokensAbove"] < 0:
+                raise ValueError("A pricing tier needs a nonnegative input token threshold")
+            result["tiers"].append({**prices, "inputTokensAbove": tier["inputTokensAbove"]})
+    return result
+
+
+def _custom_rpc_model(provider, model, definition, base):
+    info = {"provider": provider, "id": model, "name": definition.get("name", model), "api": "openai-completions",
+            "baseUrl": base, "reasoning": definition.get("reasoning", False), "input": definition.get("input", ["text"]),
+            "cost": _public_cost(definition), "contextWindow": definition.get("contextWindow", 128000),
+            "maxTokens": definition.get("maxTokens", 16384)}
+    if (not isinstance(info["name"], str) or type(info["reasoning"]) is not bool
+            or not isinstance(info["input"], list) or not info["input"] or any(v not in ("text", "image") for v in info["input"])
+            or any(type(info[k]) is not int or info[k] <= 0 for k in ("contextWindow", "maxTokens"))):
+        raise ValueError("Invalid model name, modalities, reasoning flag or token limits")
+    if "thinkingLevelMap" in definition:
+        levels = definition["thinkingLevelMap"]
+        if not isinstance(levels, dict) or any(k not in THINKING_LEVELS or v is not None and not isinstance(v, str) for k, v in levels.items()):
+            raise ValueError("Invalid model thinkingLevelMap")
+        info["thinkingLevelMap"] = levels
+    return info
+
+
+def rpc_models(active_provider, active_model):
     configured = configured_providers()
     models = []
-    for row in rows:
-        source = row["provider"]
-        key = API_KEYS.get(source) or configured.get(source, {}).get("apiKeyEnv")
-        if source == "ollama" or key and os.getenv(key) or configured.get(source, {}).get("oauth"):
-            entry = {"provider": source, "id": row["model"]}
-            if entry not in models:
-                models.append(entry)
-    return [entry for entry in selected if entry not in models] + models
+    for provider, entries in builtin_models().items():
+        if os.getenv(API_KEYS[provider], "").strip():
+            models.extend(rpc_model(provider, model) for model in entries)
+    if active_provider == "ollama" and active_model:
+        models.append(rpc_model(active_provider, active_model))
+    for provider, spec in configured.items():
+        base, key, ids, oauth = endpoint(provider, configured)
+        available = bool(key and os.getenv(key, "").strip())
+        if not available and oauth:
+            from auth_cli import credential, oauth_config, registration_digest
+            try:
+                token = credential(provider)
+            except (OSError, RuntimeError):
+                # An unavailable local keyring cannot authenticate this provider.
+                token = None
+            available = bool(token and token.get("registration") == registration_digest(oauth_config(provider))
+                             and (token.get("refresh_token") or token.get("access_token") and token.get("expires_at", 0) > time.time() + 60))
+        if available:
+            if not ids and provider == active_provider and active_model:
+                models.append({"provider": provider, "id": active_model, "name": active_model,
+                               "api": "openai-completions", "baseUrl": base})
+            entries = {m["id"]: m for m in reversed(spec.get("models", [])) if isinstance(m, dict)}
+            models.extend(_custom_rpc_model(provider, model, entries.get(model, {}), base) for model in dict.fromkeys(ids))
+    return models
 
 
 def configured_providers():
@@ -90,8 +195,8 @@ def configured_providers():
     return providers
 
 
-def endpoint(provider):
-    record = configured_providers().get(provider)
+def endpoint(provider, configured=None):
+    record = (configured if configured is not None else configured_providers()).get(provider)
     if record is None:
         return None
     if provider in API_KEYS or provider == "rotation" or not isinstance(record, dict):
@@ -108,7 +213,12 @@ def endpoint(provider):
         raise ValueError("Provide an API key environment name or a registered OAuth public client")
     if oauth and url.scheme != "https":
         raise ValueError("An OAuth model endpoint must use HTTPS")
-    models = [item if isinstance(item, str) else item["id"] for item in record.get("models", [])]
+    entries = record.get("models", [])
+    if not isinstance(entries, list):
+        raise ValueError("A provider's models must be an array")
+    models = [item.get("id") if isinstance(item, dict) else item for item in entries]
+    if any(not isinstance(model, str) or not model.strip() for model in models):
+        raise ValueError("Each configured model needs a nonempty ID")
     return base, key_name, models, oauth
 
 

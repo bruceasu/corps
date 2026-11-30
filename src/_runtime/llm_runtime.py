@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional, List, Dict, Any
 from pathlib import Path
-from _runtime.model_catalog import endpoint, thinking_efforts
+from _runtime.model_catalog import CHAT_ENDPOINTS, chat_base_url, endpoint, thinking_efforts
 
 try:
     from openai import OpenAI
@@ -402,17 +402,8 @@ def call_gemini(api_key: str, model: str, prompt: str, system_prompt: str = "") 
 
 
 def _compatible_connection(provider, model):
-    defaults = {
-        "openai": ("https://api.openai.com/v1", "gpt-4o"),
-        "groq": ("https://api.groq.com/openai/v1", "mixtral-8x7b-32768"),
-        "deepseek": ("https://api.deepseek.com/v1", "deepseek-chat"),
-        "ollama": ("http://localhost:11434/v1", "qwen2.5:7b"),
-    }
-    if provider in defaults:
-        base, fallback_model = defaults[provider]
-        base = os.getenv(provider.upper() + "_BASE_URL", base)
-        if provider == "ollama" and base.endswith(":11434"):
-            base += "/v1"
+    if provider in CHAT_ENDPOINTS:
+        base, fallback_model = chat_base_url(provider), CHAT_ENDPOINTS[provider][1]
         return os.getenv(provider.upper() + "_API_KEY", "ollama" if provider == "ollama" else ""), base, model or fallback_model
     custom = endpoint(provider)
     if custom is None:

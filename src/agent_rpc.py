@@ -7,8 +7,9 @@ from threading import Lock
 from uuid import uuid4
 
 from _runtime.bash_command import BashCommand
-from _runtime.llm_runtime import get_rotator, supports_native_tools
-from _runtime.model_catalog import THINKING_LEVELS, effective_thinking, model_declaration, rpc_models, thinking_efforts
+from _runtime.context import auto_compaction_enabled
+from _runtime.llm_runtime import supports_native_tools
+from _runtime.model_catalog import THINKING_LEVELS, effective_thinking, rpc_model, rpc_models, thinking_efforts
 from _runtime.pi_session import MAX_IMAGE_BYTES, MAX_IMAGE_RECORD, image_attachment, pi_entry
 from _runtime.turn_control import TurnControl
 from extension_ui import use_extension_ui
@@ -24,7 +25,7 @@ def prompt_images(request, agent):
         raise ValueError("Provide up to four image blocks")
     images = [image_attachment(part) for part in parts]
     if images:
-        inputs = model_declaration(agent.provider, agent.model).get("input")
+        inputs = rpc_model(agent.provider, agent.model).get("input")
         if not supports_native_tools(agent.provider, agent.model) or (inputs is not None and "image" not in inputs):
             raise ValueError("The selected model cannot accept images")
     return images
@@ -122,7 +123,7 @@ def serve(agent, source, send):
 def _serve_commands(agent, source, send, dialogs, executor, shells):
     worker = None
     control = None
-    selected_models = [{"provider": agent.provider, "id": agent.model}]
+    manual_compaction = False
     state_lock = Lock()
     bash_commands = set()
     pending_bash = []
@@ -131,10 +132,22 @@ def _serve_commands(agent, source, send, dialogs, executor, shells):
         return worker is not None and not worker.done() and not control.closed.is_set()
 
     def state():
-        return {"model": {"provider": agent.provider, "id": agent.model}, "isStreaming": running(),
+        active = running()
+        data = {"isStreaming": active,
+                "isCompacting": manual_compaction or agent.session.compacting,
+                "steeringMode": getattr(agent, "steering_mode", "one-at-a-time"),
+                "followUpMode": getattr(agent, "followup_mode", "one-at-a-time"),
+                "autoCompactionEnabled": auto_compaction_enabled(getattr(agent, "auto_compact", None)),
+                "messageCount": len(agent.session.visible_messages()), "pendingMessageCount": control.pending_count if active else 0,
                 "thinkingLevel": effective_thinking(thinking_efforts(agent.provider, agent.model), getattr(agent, "reasoning", None)),
-                "sessionId": agent.session.session_id, "sessionName": agent.session.latest_setting("session_info").get("name", agent.session.name),
+                "sessionId": agent.session.session_id,
                 "sessionFile": str(agent.session_manager.get_session_path(agent.session.name)) if agent.persist else None}
+        if agent.provider and agent.model:
+            data["model"] = rpc_model(agent.provider, agent.model)
+        name = agent.session.latest_setting("session_info").get("name")
+        if name:
+            data["sessionName"] = name
+        return data
 
     def record_settings(*settings):
         old_head = agent.session.head
@@ -188,7 +201,7 @@ def _serve_commands(agent, source, send, dialogs, executor, shells):
         try:
             result = job.run(message["command"], session.cwd or Path.cwd(), settings, update)
             with state_lock:
-                if session is agent.session and running():
+                if session is agent.session and (running() or manual_compaction):
                     pending_bash.append((session, message, result, response))
                 else:
                     save_bash(session, message, result)
@@ -209,8 +222,21 @@ def _serve_commands(agent, source, send, dialogs, executor, shells):
             with state_lock:
                 flush_bash()
 
+    def run_compaction(instructions, response):
+        nonlocal manual_compaction
+        try:
+            summary = agent.compact(instructions)
+            response["data"] = {"compaction": summary.to_dict() if summary else None}
+        except Exception as error:
+            response.update(success=False, error=str(error))
+        finally:
+            with state_lock:
+                manual_compaction = False
+                flush_bash()
+                send(response)
+
     def handle(line):
-        nonlocal control, worker
+        nonlocal control, worker, manual_compaction
         request_id = None
         command = "parse"
         try:
@@ -236,8 +262,16 @@ def _serve_commands(agent, source, send, dialogs, executor, shells):
             if request_id is not None:
                 response["id"] = request_id
             active = running()
-            if not active:
+            if not active and not manual_compaction:
                 flush_bash()
+            if command == "get_state":
+                send({**response, "data": state()})
+                return
+            if command == "get_available_models":
+                send({**response, "data": {"models": rpc_models(agent.provider, agent.model)}})
+                return
+            if manual_compaction and command != "abort_bash":
+                raise ValueError("Wait for the current compaction to finish")
             if command == "bash":
                 script = request.get("command")
                 if not isinstance(script, str) or not script.strip() or "\x00" in script:
@@ -274,8 +308,6 @@ def _serve_commands(agent, source, send, dialogs, executor, shells):
                 if not control.enqueue(text, followup=followup, images=images):
                     raise ValueError("The turn is stopping or its queue is full")
                 response["data"] = {"disposition": "queued"}
-            elif command == "get_state":
-                response["data"] = state()
             elif command == "abort":
                 if active:
                     control.stop.set()
@@ -303,10 +335,9 @@ def _serve_commands(agent, source, send, dialogs, executor, shells):
                 raise ValueError("Wait for agent_settled before using this command")
             elif command == "get_messages":
                 messages = []
-                for row in agent.session.messages:
-                    if row.role != "note":
-                        entry = session_entry(row)
-                        messages.append(entry["message"] if "message" in entry else row.to_dict())
+                for row in agent.session.visible_messages():
+                    entry = session_entry(row)
+                    messages.append(entry["message"] if "message" in entry else row.to_dict())
                 response["data"] = {"messages": messages}
             elif command == "get_entries":
                 entries = list(agent.session.entries.values())
@@ -354,7 +385,7 @@ def _serve_commands(agent, source, send, dialogs, executor, shells):
                 response["data"] = {"text": next((row.content for row in reversed(agent.session.messages)
                                                 if row.role == "assistant" and not row.tool_calls), None)}
             elif command == "get_session_stats":
-                response["data"] = {**state(), "messageCount": len(agent.session.messages), **agent.session.usage_stats()}
+                response["data"] = {**state(), **agent.session.usage_stats()}
             elif command == "new_session":
                 agent.session = ChatSession("session-" + uuid4().hex[:12])
                 agent.save()
@@ -381,19 +412,19 @@ def _serve_commands(agent, source, send, dialogs, executor, shells):
                 provider, model = request.get("provider"), request.get("modelId")
                 if not all(isinstance(item, str) and item.strip() for item in (provider, model)):
                     raise ValueError("Provider and modelId are required")
+                models = rpc_models(agent.provider, agent.model)
+                choice = next((m for m in models if (m["provider"], m["id"]) == (provider, model)), None)
+                if choice is None:
+                    raise ValueError(f"Model not found: {provider}/{model}")
                 select_model(provider, model)
-                response["data"] = state()["model"]
-            elif command in {"get_available_models", "cycle_model"}:
-                current = {"provider": agent.provider, "id": agent.model}
-                if current not in selected_models:
-                    selected_models.append(current)
-                models = rpc_models(get_rotator(), selected_models)
-                if command == "get_available_models":
-                    response["data"] = {"models": models}
-                elif len(models) == 1:
+                response["data"] = choice
+            elif command == "cycle_model":
+                models = rpc_models(agent.provider, agent.model)
+                if len(models) < 2:
                     response["data"] = None
                 else:
-                    choice = models[(models.index(current) + 1) % len(models)]
+                    current = next((i for i, m in enumerate(models) if (m["provider"], m["id"]) == (agent.provider, agent.model)), -1)
+                    choice = models[(current + 1) % len(models)]
                     select_model(choice["provider"], choice["id"])
                     response["data"] = {"model": choice, "thinkingLevel": agent.reasoning, "isScoped": False}
             elif command == "get_available_thinking_levels":
@@ -426,8 +457,9 @@ def _serve_commands(agent, source, send, dialogs, executor, shells):
                 resources = agent.orchestrator.resources
                 response["data"] = {"commands": resources.list_commands() if resources is not None else []}
             elif command == "compact":
-                summary = agent.compact(request.get("customInstructions", ""))
-                response["data"] = {"compaction": summary.to_dict() if summary else None}
+                manual_compaction = True
+                executor.submit(run_compaction, request.get("customInstructions", ""), response)
+                return
             elif command == "export_html":
                 path = Path(request.get("outputPath", "")).expanduser()
                 if path.suffix.lower() != ".html":

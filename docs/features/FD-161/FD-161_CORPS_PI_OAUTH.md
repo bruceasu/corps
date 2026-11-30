@@ -1,7 +1,7 @@
 # FD-161: corps 补齐 pi 的 OAuth、包生态与协议兼容
 
 **Status:** In Progress
-**Revision:** 8
+**Revision:** 9
 **Priority:** Medium
 **Evidence policy:** Markdown
 **Review policy:** Independent
@@ -19,6 +19,7 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 
 ## Verification
 
+- Revision 9 在 Windows 用隔离会话、回环模型及 Pi 1.0.2 CLI 执行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli`，63 项通过。对照五个供应商的 91 个模型，逐项核对名称、输入、窗口、费率及其余公开字段，按实际适配器核对 OpenAI 协议、DeepSeek 地址及 Google 名称。两边均验证列举与切换自定义模型、排队后清空、手动压缩中读状态以及压缩后的消息数。另验证 corps 自动压缩时两个状态标志同时成立、失败后清除压缩状态，以及本地 OAuth 凭据过滤。10 个变更 Python 文件通过内存编译。补充分段费率后重跑对应两项用例通过。供应商 Key、OAuth 记录和回环推理均使用测试数据。
 - Revision 8 在 Windows 使用 Pi 1.0.2 临时副本、隔离会话和本机回环服务，执行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli`，58 项通过。10 个变更 Python 文件通过内存编译。命令产生 2,500 行时，两个 CLI 都返回最后 2,000 行，完整日志可读。会话交换用例还核对超过 1 MiB 的 PNG、图文顺序、成功和失败的工具回执、分支隔离及原始工具参数脱敏。
 - Revision 7 在临时 Pi 源码副本安装锁定的依赖并校验模型目录的 SHA-256。设置 `CORPS_PI_CHECKOUT` 和 `PYTHONPATH=src;src/tests`，执行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli`，54 项通过。覆盖回环模型接收图片、超过 1 MiB 的纯图片输入、取消队列、模型控制、跨进程恢复、重试次数和事件顺序。11 个变更 Python 文件通过内存编译。模型响应和 HTTP 503 均由本机测试服务产生。
 - Revision 6 的同组回归通过 46 项，包括 Pi 与 corps 的多工具成功、单项失败和取消对照，以及会话选择、图片草稿和用量记录。14 个变更 Python 文件通过内存编译。
@@ -28,6 +29,9 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 - %% NEEDS_INPUT: 真实 OAuth 和模型协议验收依赖目标服务的测试账号和调用授权。先完成不依赖真实凭据的协议与本地实现。
 
 ## 当前进度
+
+- 1.3 补齐 `get_state` 和 `get_available_models`。RPC 可在手动及自动压缩时读取状态。手动压缩占用当前会话写入权。消息数与当前分支压缩后的可见列表一致，排队数来自尚未消费的两个队列。Pi 在首个模型回合追加系统消息，corps 在请求时组装系统提示，因此同一示例续问后的可见消息数可能相差一条。后续继续对照会话事件的字段及次序。
+- 1.3 内置模型描述取自 Pi 1.0.2 对应的固定目录，原始数据 SHA-256 为 `d28b6de6985826060b6e2ccf589d16800d9fdbc40681ae4c698421c92d2ff86f`。提取五个已接入供应商的 91 个聊天模型，运行时使用本地数据。模型状态、列表和切换响应共用相同描述。OpenAI 采用 corps 已实现的 Chat Completions 协议，Google 沿用 corps 的 `gemini` 名称。自定义模型只公开受支持的描述字段，OAuth 可用性检查只读取本机登录记录。实时价格、账户对单个模型的权限及供应商实际调用仍待另行验收。
 
 - 1.3 实现本地 RPC 的 `bash` 和 `abort_bash`。在 Windows 用相同的客户端驱动 Pi 与 corps，核对工作目录、退出码、流式输出、取消后的复用，并通过操作系统进程句柄确认孙进程已退出。设置 `excludeFromContext` 的命令可在会话中查看，续问时回环服务只收到公开输出。
 - 1.3 会话交换保留用户图文顺序、工具回执里的图片、工具调用 ID、已记录的错误状态及分支。真实 Pi CLI 和重新启动的 corps CLI 读取同一组记录，回环模型收到选中分支内的图片和历史回执。本地未完整记录的供应商用量保留已知字段，工具原始参数继续脱敏。Linux/macOS 的进程树取消、其余 RPC 和终端行为仍待验收。

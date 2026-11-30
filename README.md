@@ -47,6 +47,12 @@ RPC 客户端可发送 `{"type":"bash","id":"check","command":"pwd"}`，命令�
 
 ### RPC 图片、会话控制与重试
 
+`get_state` 在模型生成和压缩期间均可查询。`isStreaming` 和 `isCompacting` 分别反映当前回合和压缩操作。`pendingMessageCount` 是尚未取出的插话与后续消息总数，`messageCount` 对应当前分支压缩后 `get_messages` 可见的消息。返回值还包括两个队列的处理模式和自动压缩开关。会话设置了显示名称后，响应才包含 `sessionName`。
+
+`get_available_models` 根据本机供应商配置、API Key 或匹配的 OAuth 登录列出模型。内置目录随程序提供，包含 Pi 1.0.2 固定版本的 91 个聊天模型。查询会返回名称、输入类型、推理能力、上下文上限、最大输出量及目录费率。`api` 和 `baseUrl` 对应 corps 的连接方式，OpenAI 使用 Chat Completions，Google 在 corps 中的供应商名是 `gemini`。正在使用且缺乏目录资料的本地模型只返回已知字段。
+
+自定义兼容端点可在模型项设置 `name`、`input`、`reasoning`、`thinkingLevelMap`、`contextWindow`、`maxTokens` 及 `cost`。使用简写模型名时，描述采用 Pi 的自定义模型默认值，包括文本输入、128,000 上下文、16,384 最大输出及零费率。费率用于描述配置，实际账单由供应商结算。`set_model` 接受可用列表中的供应商与模型 ID。
+
 `prompt`、`steer` 和 `follow_up` 接受 Pi 格式的 `images` 数组。每项包含 `type: "image"`、`mimeType` 和 base64 字符串 `data`。支持 PNG、JPEG、GIF、WebP，每条消息最多 4 张，解码后每张不超过 2 MiB。只发图片时把 `message` 设为 `""`。队列中的图片随所属消息交给模型，`clear_queue` 返回已移除消息的文字并清除其附件。
 
 `set_session_name` 设置显示名称，原会话名仍用于 `--session`。用 `cycle_model` 在运行时选用的模型和已配置的候选模型间切换，用 `cycle_thinking_level` 切换当前模型支持的推理级别。只有一个选择时，循环命令返回 `null`。自定义兼容模型可在 `models.json` 的模型项声明 `input`、`reasoning` 和 `thinkingLevelMap`。重新打开会话会恢复本地 RPC 选择的模型；启动参数可显式覆盖。

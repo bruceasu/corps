@@ -121,6 +121,13 @@ def fixture_endpoint(read_paths=(), inspect_request=None):
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": {"message": f"{status} Service Unavailable", "type": "server_error"}}).encode())
                 return
+            if not body.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"id": "offline", "object": "chat.completion", "created": 1, "model": "fixture",
+                    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "summary"}}]}).encode())
+                return
             paused = any("pause fixture" in str(m.get("content")) for m in body["messages"])
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -260,7 +267,7 @@ class PiExchangeTest(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv("CORPS_PI_CHECKOUT"), "set CORPS_PI_CHECKOUT to run against the upstream CLI")
 class LivePiRpcTest(unittest.TestCase):
-    def clients(self, stack, base_url=None, reads=False, extra_models=(), settings=None, root=None, records=None):
+    def clients(self, stack, base_url=None, reads=False, extra_models=(), settings=None, root=None, records=None, extra_env=None):
         root = root or Path(stack.enter_context(tempfile.TemporaryDirectory()))
         source = root / "source.jsonl"
         write_jsonl(source, records or branch_fixture(root))
@@ -280,10 +287,11 @@ class LivePiRpcTest(unittest.TestCase):
             env.update(HOME=str(config), USERPROFILE=str(config), TEMP=str(root), TMP=str(root), PI_OFFLINE="1",
                        PI_CODING_AGENT_DIR=str(config), CORPS_CONFIG_DIR=str(config), FIXTURE_KEY="offline",
                        NO_PROXY="127.0.0.1", PYTHONIOENCODING="utf-8")
+            env.update(extra_env or {})
             if base_url:
-                specs = [{"id": model, "input": ["text", "image"]}, *extra_models]
+                specs = [{"id": model, "input": ["text", "image"], "contextWindow": 32768, "maxTokens": 4096}, *extra_models]
                 record = {"baseUrl": base_url, "api": "openai-completions", "apiKey": "offline",
-                          "models": [{"name": s["id"], "contextWindow": 32768, "maxTokens": 4096, **s} for s in specs]}
+                          "models": specs}
                 if kind == "corps":
                     record = {"baseUrl": base_url, "apiKeyEnv": "FIXTURE_KEY", "models": specs}
                 (config / "models.json").write_text(json.dumps({"providers": {provider: record}}), encoding="utf-8")
@@ -302,6 +310,132 @@ class LivePiRpcTest(unittest.TestCase):
             stack.callback(client.close)
             clients.append(client)
         return clients
+
+    def test_public_model_definitions_and_live_queue_state(self):
+        with ExitStack() as stack:
+            url, paused, release = stack.enter_context(fixture_endpoint())
+            spec = {"id": "thinker", "name": "Local Thinker", "reasoning": True, "input": ["text"],
+                    "thinkingLevelMap": {"minimal": None}, "cost": {"input": 1, "output": 2, "cacheRead": 0.5, "cacheWrite": 3}}
+            spec["cost"]["tiers"] = [{**spec["cost"], "inputTokensAbove": 32000, "output": 4}]
+            settings = {"steeringMode": "all", "compaction": {"enabled": False}}
+            clients = self.clients(stack, url, extra_models=[spec], settings=settings)
+            snapshots = []
+            for client in clients:
+                paused.clear()
+                release.clear()
+                models = client.request("get_available_models")["data"]["models"]
+                state = client.request("get_state")["data"]
+                state.pop("sessionFile")  # Each CLI owns its own storage path.
+                self.assertEqual(state["model"], models[0])
+                self.assertNotIn("sessionName", state)
+                self.assertFalse(state["autoCompactionEnabled"])
+                self.assertEqual((state["steeringMode"], state["messageCount"]), ("all", 3))
+                self.assertEqual(len(models), 2)
+                self.assertNotIn("apiKey", str(models))
+                self.assertEqual(client.request("set_model", provider="fixture-provider", modelId="thinker")["data"], models[1])
+                self.assertEqual(client.request("get_state")["data"]["model"], models[1])
+                self.assertEqual(client.request("cycle_model")["data"]["model"], models[0])
+                self.assertFalse(client.request("set_model", provider="fixture-provider", modelId="missing")["success"])
+                client.send("prompt", message="pause fixture")
+                self.assertTrue(paused.wait(10))
+                self.assertTrue(client.request("steer", message="adjust")["success"])
+                self.assertTrue(client.request("follow_up", message="after")["success"])
+                busy = client.request("get_state")["data"]
+                self.assertTrue(busy["isStreaming"])
+                self.assertFalse(busy["isCompacting"])
+                self.assertEqual(busy["pendingMessageCount"], 2)
+                self.assertEqual(client.request("get_available_models")["data"]["models"], models)
+                client.request("clear_queue")
+                self.assertEqual(client.request("get_state")["data"]["pendingMessageCount"], 0)
+                release.set()
+                client.until_settled()
+                settled = client.request("get_state")["data"]
+                self.assertFalse(settled["isStreaming"])
+                self.assertEqual(settled["messageCount"], len(client.request("get_messages")["data"]["messages"]))
+                snapshots.append((models, state))
+            self.assertEqual(*snapshots)
+
+    def test_builtin_model_catalog_uses_offline_provider_definitions(self):
+        with ExitStack() as stack:
+            providers = {"openai", "groq", "anthropic", "deepseek", "gemini"}
+            keys = {p.upper() + "_API_KEY": "offline-test-only" for p in providers}
+            pi, corps = self.clients(stack, extra_env=keys)
+            expected = {}
+            for item in pi.request("get_available_models")["data"]["models"]:
+                if item["provider"] == "google":
+                    item["provider"] = "gemini"
+                if item["provider"] not in providers:
+                    continue
+                if item["provider"] == "openai":
+                    self.assertEqual(item["api"], "openai-responses")
+                    item["api"] = "openai-completions"
+                    item.pop("compat", None)  # Pi's Responses API options do not describe the corps transport.
+                elif item["provider"] == "deepseek":
+                    item["baseUrl"] = "https://api.deepseek.com/v1"
+                expected[item["provider"], item["id"]] = item
+            actual = {(m["provider"], m["id"]): m for m in corps.request("get_available_models")["data"]["models"]}
+            self.assertEqual(len(expected), 91)
+            self.assertEqual(actual, expected)
+
+    def test_state_is_readable_during_manual_compaction(self):
+        with ExitStack() as stack:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            rows = branch_fixture(root)
+            for i in range(6):
+                rows.append({**rows[-1], "id": f"turn{i}", "parentId": rows[-1]["id"],
+                             "message": {**rows[-1]["message"], "content": "previous work " * 250}})
+            waiting, release = threading.Event(), threading.Event()
+            def pause_request(_body):
+                waiting.set()
+                release.wait(10)
+            url, _, _ = stack.enter_context(fixture_endpoint(inspect_request=pause_request))
+            clients = self.clients(stack, url, records=rows, root=root, settings={"compaction": {"keepRecentTokens": 32}},
+                                   extra_env={"CORPS_CONTEXT_KEEP": "32"})
+            for client in clients:
+                waiting.clear()
+                release.clear()
+                before = client.request("get_state")["data"]["messageCount"]
+                client.send("compact")
+                try:
+                    self.assertTrue(waiting.wait(10))
+                    state = client.request("get_state")["data"]
+                    self.assertTrue(state["isCompacting"])
+                    self.assertFalse(state["isStreaming"])
+                    self.assertEqual(state["messageCount"], before)
+                    if client is clients[1]:
+                        self.assertFalse(client.request("new_session")["success"])
+                        self.assertEqual(client.request("get_state")["data"]["sessionId"], state["sessionId"])
+                finally:
+                    release.set()
+                while True:
+                    event = client.next()
+                    if event.get("command") == "compact":
+                        self.assertTrue(event["success"], event)
+                        break
+                after = client.request("get_state")["data"]
+                self.assertFalse(after["isCompacting"])
+                self.assertLess(after["messageCount"], before)
+                self.assertEqual(after["messageCount"], len(client.request("get_messages")["data"]["messages"]))
+
+    def test_automatic_compaction_is_visible_during_a_python_turn(self):
+        with ExitStack() as stack:
+            waiting, release = threading.Event(), threading.Event()
+            def pause_summary(body):
+                if "Summarize these conversation records" in body["messages"][0]["content"]:
+                    waiting.set()
+                    release.wait(10)
+            url, _, _ = stack.enter_context(fixture_endpoint(inspect_request=pause_summary))
+            _, client = self.clients(stack, url, extra_env={"CORPS_CONTEXT_WINDOW": "1024", "CORPS_CONTEXT_RESERVE": "128",
+                                                            "CORPS_CONTEXT_KEEP": "16"})
+            client.send("prompt", message="evaluate " * 1100)
+            try:
+                self.assertTrue(waiting.wait(10))
+                state = client.request("get_state")["data"]
+                self.assertTrue(state["isStreaming"] and state["isCompacting"])
+            finally:
+                release.set()
+            client.until_settled()
+            self.assertFalse(client.request("get_state")["data"]["isCompacting"])
 
     def test_reopen_images_receipts_and_branches_in_real_clients(self):
         import base64

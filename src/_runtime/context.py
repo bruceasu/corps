@@ -18,6 +18,10 @@ def context_limits():
     return window - reserve, keep
 
 
+def auto_compaction_enabled(setting):
+    return os.getenv("CORPS_AUTO_COMPACT", "1") != "0" if setting is None else setting
+
+
 def compact(session, provider, model, instructions="", *, keep=None, cancelled=None):
     old_summary, entries = session.context()
     entries = [row for row in entries if row.role not in {"system", "compaction", "branch-summary"}]
@@ -35,8 +39,12 @@ def compact(session, provider, model, instructions="", *, keep=None, cancelled=N
         return None
 
     previous = old_summary.content if old_summary else None
-    summary = summarize(entries[:cut], provider, model, instructions, previous=previous, cancelled=cancelled)
-    return session.add_message("compaction", summary, first_kept=entries[cut].id)
+    session.compacting = True
+    try:
+        summary = summarize(entries[:cut], provider, model, instructions, previous=previous, cancelled=cancelled)
+        return session.add_message("compaction", summary, first_kept=entries[cut].id)
+    finally:
+        session.compacting = False
 
 
 def summarize(entries, provider, model, instructions="", *, previous=None, cancelled=None):

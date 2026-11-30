@@ -1,12 +1,11 @@
 import json
-import os
 import re
 from enum import Enum
 from typing import Any, Dict, List, Optional, Set, Callable
 from pathlib import Path
 from uuid import uuid4
 
-from _runtime.context import compact, context_limits, estimated_tokens
+from _runtime.context import auto_compaction_enabled, compact, context_limits, estimated_tokens
 from _runtime.llm_runtime import (
     FallbackPolicy, GenerationProfile, LlmErrorKind, LlmInvocationError, LlmMessage, LlmRequest, LlmToolCall, StructuredOutputContract,
     generate_llm_text, invoke_llm, invoke_structured_llm, supports_native_tools,
@@ -253,7 +252,7 @@ class DPEFOrchestrator:
         if on_delta is not None:
             options["on_delta"] = on_delta
         limit, keep = context_limits()
-        auto_compact = os.getenv("CORPS_AUTO_COMPACT", "1") != "0" if control is None or control.auto_compact is None else control.auto_compact
+        auto_compact = auto_compaction_enabled(control.auto_compact if control else None)
         profile = GenerationProfile(reasoning=control.reasoning if control is not None else None,
                                     managed_retries=control is not None and control.auto_retry is not None)
         last_compaction_probe = None

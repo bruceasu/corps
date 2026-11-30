@@ -490,6 +490,29 @@ class PiRuntimeTest(unittest.TestCase):
             with self.assertRaises(LlmInvocationError):
                 compact(session, "openai", "test", keep=1)
         self.assertEqual(session.to_dict(), original)
+        self.assertFalse(session.compacting)
+
+    def test_model_listing_only_exposes_public_fields_and_locally_usable_accounts(self):
+        from _runtime.model_catalog import rpc_model, rpc_models
+        from auth_cli import registration_digest
+        provider = {"baseUrl": "https://example.invalid/v1", "apiKeyEnv": "FIXTURE_KEY", "models": ["one"],
+                    "headers": {"Authorization": "hidden-header"}}
+        account = {"baseUrl": "https://oauth.invalid/v1", "models": [{"id": "two", "token": "hidden-model"}], "oauth": {}}
+        providers = {"fixture": provider, "signed": account}
+        with patch.dict(os.environ, {"FIXTURE_KEY": "hidden-key"}, clear=True), \
+                patch("_runtime.model_catalog.configured_providers", return_value=providers), \
+                patch("auth_cli.credential") as token, patch("auth_cli.oauth_config", return_value={"resource": account["baseUrl"]}), \
+                patch("auth_cli.access_token", side_effect=AssertionError("listing must not refresh credentials")):
+            token.return_value = None
+            self.assertEqual([m["id"] for m in rpc_models("signed", "two")], ["one"])
+            token.return_value = {"registration": "previous", "refresh_token": "hidden-refresh"}
+            self.assertEqual([m["id"] for m in rpc_models("signed", "two")], ["one"])
+            token.return_value["registration"] = registration_digest({"resource": account["baseUrl"]})
+            models = rpc_models("signed", "two")
+            self.assertEqual([m["id"] for m in models], ["one", "two"])
+            self.assertNotIn("hidden-", json.dumps(models))
+            self.assertEqual(rpc_model("signed", "two"), models[1])
+            self.assertEqual((models[0]["contextWindow"], models[0]["maxTokens"], models[0]["input"]), (128000, 16384, ["text"]))
 
     def test_rpc_prompt_acceptance_precedes_execution_events(self):
         output = io.StringIO()
