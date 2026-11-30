@@ -87,9 +87,18 @@ class RpcClient:
         self.process.stdout.close()
         self.errors.close()
 
+    def until_settled(self, on_event=None):
+        events = []
+        while not events or events[-1]["type"] != "agent_settled":
+            record = self.next()
+            events.append(record)
+            if on_event:
+                on_event(record)
+        return events
+
 
 @contextmanager
-def fixture_endpoint(read_paths=()):
+def fixture_endpoint(read_paths=(), inspect_request=None):
     # Both clients receive static SSE bytes from loopback; no provider SDK contacts a vendor.
     awaiting_abort = threading.Event()
     release = threading.Event()
@@ -105,6 +114,13 @@ def fixture_endpoint(read_paths=()):
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            status = inspect_request(body) if inspect_request else None
+            if status:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": {"message": f"{status} Service Unavailable", "type": "server_error"}}).encode())
+                return
             paused = any("pause fixture" in str(m.get("content")) for m in body["messages"])
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -197,7 +213,7 @@ class PiExchangeTest(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv("CORPS_PI_CHECKOUT"), "set CORPS_PI_CHECKOUT to run against the upstream CLI")
 class LivePiRpcTest(unittest.TestCase):
-    def clients(self, stack, base_url=None, reads=False):
+    def clients(self, stack, base_url=None, reads=False, extra_models=(), settings=None):
         root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         source = root / "source.jsonl"
         write_jsonl(source, branch_fixture(root))
@@ -217,11 +233,14 @@ class LivePiRpcTest(unittest.TestCase):
                        PI_CODING_AGENT_DIR=str(config), CORPS_CONFIG_DIR=str(config), FIXTURE_KEY="offline",
                        NO_PROXY="127.0.0.1", PYTHONIOENCODING="utf-8")
             if base_url:
+                specs = [{"id": model, "input": ["text", "image"]}, *extra_models]
                 record = {"baseUrl": base_url, "api": "openai-completions", "apiKey": "offline",
-                          "models": [{"id": model, "name": "Fixture", "contextWindow": 32768, "maxTokens": 4096}]}
+                          "models": [{"name": s["id"], "contextWindow": 32768, "maxTokens": 4096, **s} for s in specs]}
                 if kind == "corps":
-                    record = {"baseUrl": base_url, "apiKeyEnv": "FIXTURE_KEY", "models": [model]}
+                    record = {"baseUrl": base_url, "apiKeyEnv": "FIXTURE_KEY", "models": specs}
                 (config / "models.json").write_text(json.dumps({"providers": {provider: record}}), encoding="utf-8")
+            if settings:
+                (config / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
             arguments = ["--mode", "rpc", "--provider", provider, "--model", model]
             if kind == "pi":
                 cmd = [shutil.which("node"), "--import", (upstream / "src/experimental/source-resolver.ts").as_uri(),
@@ -235,6 +254,122 @@ class LivePiRpcTest(unittest.TestCase):
             stack.callback(client.close)
             clients.append(client)
         return clients
+
+    def test_images_reach_model_for_prompt_steer_and_follow_up_and_clear_discards_them(self):
+        import base64
+        from io import BytesIO
+        from PIL import Image
+
+        def picture(color):
+            stream = BytesIO()
+            Image.new("RGB", (1, 1), color).save(stream, format="PNG")
+            return {"type": "image", "mimeType": "image/png", "data": base64.b64encode(stream.getvalue()).decode()}
+
+        pictures = {k: picture(color) for k, color in (("pause fixture initial", "red"), ("adjust", "blue"),
+                    ("afterwards", "green"), ("discard", "yellow"))}
+        with ExitStack() as stack:
+            seen = []
+            url, paused, release = stack.enter_context(fixture_endpoint(inspect_request=seen.append))
+            for client in self.clients(stack, url):
+                seen.clear()
+                paused.clear()
+                release.clear()
+                self.assertTrue(client.request("prompt", message="pause fixture initial", images=[pictures["pause fixture initial"]])["success"])
+                self.assertTrue(paused.wait(timeout=5))
+                for cmd in ("steer", "follow_up"):
+                    self.assertTrue(client.request(cmd, message="discard", images=[pictures["discard"]])["success"])
+                cleared = client.request("clear_queue")["data"]
+                self.assertEqual((cleared["steering"], cleared["followUp"]), (["discard"], ["discard"]))
+                for cmd, title in (("steer", "adjust"), ("follow_up", "afterwards")):
+                    self.assertTrue(client.request(cmd, message=title, images=[pictures[title]])["success"])
+                release.set()
+                client.until_settled()
+                delivered = []
+                for request in seen:
+                    last = [m for m in request["messages"] if m["role"] == "user"][-1]["content"]
+                    title = next(p["text"] for p in last if p["type"] == "text")
+                    urls = [p["image_url"]["url"] for p in last if p["type"] == "image_url"]
+                    self.assertEqual(urls, ["data:image/png;base64," + pictures[title]["data"]])
+                    self.assertNotIn(pictures["discard"]["data"], json.dumps(request))
+                    delivered.append(title)
+                self.assertEqual(delivered, ["pause fixture initial", "adjust", "afterwards"])
+
+    def test_session_title_and_model_controls_match_upstream(self):
+        with ExitStack() as stack:
+            bodies = []
+            url, _, _ = stack.enter_context(fixture_endpoint(inspect_request=bodies.append))
+            specs = [{"id": "fixture-thinker", "reasoning": True, "thinkingLevelMap": {"minimal": None}}]
+            for client in self.clients(stack, url, extra_models=specs):
+                before = client.request("get_state")["data"]
+                self.assertTrue(client.request("set_session_name", name="  Bug triage  ")["success"])
+                self.assertFalse(client.request("set_session_name", name="  ")["success"])
+                state = client.request("get_state")["data"]
+                self.assertEqual((state["sessionId"], state["sessionFile"], state["sessionName"]),
+                                 (before["sessionId"], before["sessionFile"], "Bug triage"))
+                self.assertIsNone(client.request("cycle_thinking_level").get("data"))
+                next_model = client.request("cycle_model")["data"]
+                self.assertEqual(next_model["model"]["id"], "fixture-thinker")
+                self.assertFalse(next_model["isScoped"])
+                self.assertTrue(client.request("set_thinking_level", level="off")["success"])
+                self.assertEqual(client.request("get_available_thinking_levels")["data"]["levels"], ["off", "low", "medium", "high"])
+                self.assertEqual(client.request("cycle_thinking_level")["data"]["level"], "low")
+                client.send("prompt", message="check switched model")
+                client.until_settled()
+                self.assertEqual(bodies[-1]["model"], "fixture-thinker")
+                self.assertEqual(bodies[-1]["reasoning_effort"], "low")
+                self.assertEqual(client.request("cycle_model")["data"]["model"]["id"], "fixture")
+                self.assertTrue(client.request("new_session")["success"])
+                self.assertTrue(client.request("switch_session", sessionPath=before["sessionFile"])["success"])
+                reopened = client.request("get_state")["data"]
+                self.assertEqual(reopened["sessionName"], "Bug triage")
+
+    def test_retry_after_tools_success_cancel_or_disabled(self):
+        for mode in ("recover", "cancel", "disabled"):
+            with self.subTest(mode=mode), ExitStack() as stack:
+                root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+                path = root / "available.txt"
+                path.write_text("offline read succeeded", encoding="utf-8")
+                requests = []
+
+                def fail_first_after_tools(body):
+                    if body["messages"][-1]["role"] == "tool":
+                        requests.append(body["messages"])
+                        if len(requests) == 1:
+                            return 503
+
+                url, _, _ = stack.enter_context(fixture_endpoint([path, root / "missing.txt"], fail_first_after_tools))
+                settings = {"retry": {"maxRetries": 2, "baseDelayMs": 1000, "provider": {"maxRetries": 0}}}
+                for client in self.clients(stack, url, reads=True, settings=settings):
+                    requests.clear()
+                    self.assertTrue(client.request("set_auto_retry", enabled=mode != "disabled")["success"])
+                    client.send("prompt", message="Read both files and summarize.")
+
+                    def cancel(event):
+                        if mode == "cancel" and event["type"] == "auto_retry_start":
+                            client.send("abort_retry")
+
+                    events = client.until_settled(cancel)
+                    retries = [e for e in events if e["type"] in ("auto_retry_start", "auto_retry_end")]
+                    starts = [e["toolCallId"] for e in events if e["type"] == "tool_execution_start"]
+                    self.assertEqual(starts, ["read_0", "read_1"])
+                    self.assertEqual(len(requests), 2 if mode == "recover" else 1)
+                    if mode == "disabled":
+                        self.assertEqual(retries, [])
+                    else:
+                        self.assertEqual([e["type"] for e in retries], ["auto_retry_start", "auto_retry_end"])
+                        self.assertEqual(retries[0]["attempt"], 1)
+                        self.assertEqual(retries[-1]["success"], mode == "recover")
+                        lifecycle = [(e["type"], e.get("willRetry")) for e in events
+                                     if e["type"] in ("agent_start", "agent_end", "auto_retry_start", "auto_retry_end", "agent_settled")]
+                        expected = [("agent_start", None), ("agent_end", True), ("auto_retry_start", None)]
+                        if mode == "recover":
+                            expected += [("agent_start", None), ("auto_retry_end", None), ("agent_end", False)]
+                        else:
+                            expected.append(("auto_retry_end", None))
+                        self.assertEqual(lifecycle, [*expected, ("agent_settled", None)])
+                    if mode == "recover":
+                        self.assertEqual(requests[0], requests[1])
+                        self.assertEqual(client.request("get_last_assistant_text")["data"]["text"], "hello")
 
     def test_tool_batch_events_and_receipts_match_both_clients(self):
         with ExitStack() as stack:

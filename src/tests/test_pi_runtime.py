@@ -26,6 +26,129 @@ from session import ChatSession, SessionManager
 
 
 class PiRuntimeTest(unittest.TestCase):
+    def test_rpc_rejects_invalid_and_oversized_images_before_starting_turn(self):
+        import base64
+        from agent import Agent
+        from agent_rpc import MAX_IMAGE_BYTES
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            agent = Agent("openai", "fixture", knowledge_dir=root / "kb", session_manager=SessionManager(root / "sessions"))
+            payload = base64.b64encode(b"x" * (MAX_IMAGE_BYTES + 1)).decode()
+            valid = {"type": "image", "mimeType": "image/png", "data": "eA=="}
+            inputs = [[{**valid, "data": payload}], [{**valid, "data": "not base64"}], [valid] * 5,
+                      [{**valid, "mimeType": "text/html"}], {"invalid": True}]
+            source = io.BytesIO(b"".join((json.dumps({"id": str(i), "type": "prompt", "message": "look", "images": items})
+                                          + "\n").encode() for i, items in enumerate(inputs)))
+            records = []
+            with patch.object(agent, "prompt") as prompt:
+                serve(agent, source, records.append)
+            prompt.assert_not_called()
+            self.assertEqual([(r["id"], r["success"]) for r in records], [(str(i), False) for i in range(len(inputs))])
+
+    def test_rpc_accepts_large_image_only_prompt_through_jsonl(self):
+        import base64
+        import random
+        from PIL import Image
+        from agent import Agent
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            agent = Agent("openai", "fixture", knowledge_dir=root / "kb", session_manager=SessionManager(root / "sessions"))
+            png = io.BytesIO()
+            Image.frombytes("RGB", (640, 640), random.Random(1).randbytes(640 * 640 * 3)).save(png, format="PNG")
+            data = base64.b64encode(png.getvalue()).decode()
+            msg = {"type": "prompt", "id": "picture", "message": "",
+                   "images": [{"type": "image", "mimeType": "image/png", "data": data}]}
+            records = []
+            received = []
+            def answer(request, **kwargs):
+                received.append(request.messages[-1].images[0]["data"])
+                return LlmResult("picture received", "openai", "fixture", 0, "stop")
+            with patch("orchestrator.invoke_llm", side_effect=answer):
+                serve(agent, io.BytesIO((json.dumps(msg) + "\n").encode()), records.append)
+            self.assertTrue(records[0]["success"])
+            self.assertGreater(len(data), 1024 * 1024)
+            self.assertTrue(received == [data])
+
+    def test_rpc_title_model_and_global_retry_setting_survive_process_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "config"
+            config.mkdir()
+            (config / "settings.json").write_text('{"retry":{"baseDelayMs":1234},"theme":"keep"}', encoding="utf-8")
+            (config / "models.json").write_text(json.dumps({"providers": {"fixture-api": {
+                "baseUrl": "http://127.0.0.1:9/v1", "apiKeyEnv": "FIXTURE_KEY",
+                "models": ["one", {"id": "two", "reasoning": True}]}}}), encoding="utf-8")
+            manager = SessionManager(root / "sessions")
+            manager.save_session(ChatSession("original"))
+            env = {**os.environ, "HOME": str(root), "USERPROFILE": str(root), "CORPS_CONFIG_DIR": str(config),
+                   "FIXTURE_KEY": "offline"}
+            cmd = [sys.executable, "-B", str(Path(__file__).resolve().parents[1] / "main.py"), "--mode", "rpc",
+                   "--no-mcp", "--no-extensions", "--session", "original", "--session-dir", str(manager.session_dir)]
+            def run(extra, *commands):
+                payload = "".join(json.dumps(command) + "\n" for command in commands)
+                out = subprocess.run(cmd + extra, cwd=root, env=env, input=payload.encode(), capture_output=True,
+                                     timeout=10, check=True)
+                records = [json.loads(line) for line in out.stdout.splitlines()]
+                self.assertTrue(all(r["success"] for r in records), records)
+                return records
+            run(["--provider", "fixture-api", "--model", "one"], {"type": "set_session_name", "name": "My review"},
+                {"type": "set_model", "provider": "fixture-api", "modelId": "two"},
+                {"type": "set_thinking_level", "level": "high"}, {"type": "set_auto_retry", "enabled": False})
+            state = run([], {"type": "get_state"})[0]["data"]
+            self.assertEqual((state["sessionId"], state["sessionName"], state["model"]["id"], state["thinkingLevel"]),
+                             ("original", "My review", "two", "high"))
+            self.assertEqual(Path(state["sessionFile"]), manager.get_session_path("original"))
+            self.assertEqual(json.loads((config / "settings.json").read_text()),
+                             {"retry": {"enabled": False, "baseDelayMs": 1234}, "theme": "keep"})
+
+    def test_steering_image_survives_a_tool_boundary_and_grouped_followups_stay_distinct(self):
+        from agent import Agent
+        image = {"mime": "image/png", "data": "eA=="}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            agent = Agent("openai", "fixture", knowledge_dir=root / "kb", session_manager=SessionManager(root / "sessions"))
+            agent.followup_mode = "all"
+            control = agent.new_control()
+            call = LlmToolCall("once", "dispatch_tool", json.dumps({"action": "tool", "name": "read-file", "args": {"path": "fixture"}}))
+            seen = []
+            def respond(request, **kwargs):
+                seen.append([(m.content, list(m.images)) for m in request.messages if m.role == "user"])
+                if len(seen) == 1:
+                    control.enqueue("inspect", images=[image])
+                    control.enqueue("next", followup=True)
+                    control.enqueue("last", images=[image], followup=True)
+                    return LlmResult("", "openai", "fixture", 1, "tool_calls", tool_calls=(call,))
+                return LlmResult("ok", "openai", "fixture", 1, "stop")
+            with patch("orchestrator.invoke_llm", side_effect=respond), patch.object(
+                    agent.orchestrator, "_execute_action", return_value={"ok": True, "output": "read"}) as execute:
+                agent.prompt("start", control=control)
+            execute.assert_called_once()
+            self.assertEqual(len(seen), 3)
+            self.assertEqual(seen[1][-1], ("inspect", [image]))
+            self.assertEqual(seen[2][-2:], [("next", []), ("last", [image])])
+            restored = agent.session_manager.load_session(agent.session.name)
+            self.assertEqual([(r.content, r.images) for r in restored.messages if r.role == "user"], seen[2])
+
+    def test_transient_retry_budget_and_permanent_errors(self):
+        from agent import Agent
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for kind, expected in ((LlmErrorKind.TRANSIENT, 3), (LlmErrorKind.AUTHENTICATION, 1)):
+                events = []
+                agent = Agent("openai", "fixture", persist=False, knowledge_dir=root / "kb",
+                              session_manager=SessionManager(root / "sessions"), emit=events.append)
+                agent.max_retries, agent.retry_delay_ms = 2, 0
+                with patch("orchestrator.invoke_llm", side_effect=LlmInvocationError("failed", kind)) as invoke:
+                    with self.assertRaises(LlmInvocationError):
+                        agent.prompt("summarize")
+                self.assertEqual(invoke.call_count, expected)
+                self.assertEqual([r["attempt"] for r in events if r["type"] == "auto_retry_start"],
+                                 list(range(1, expected)))
+                ends = [r["success"] for r in events if r["type"] == "auto_retry_end"]
+                self.assertEqual(ends, [False] if expected > 1 else [])
+
     def test_cancel_during_tool_batch_records_skipped_call_without_running_it(self):
         from agent import Agent
 

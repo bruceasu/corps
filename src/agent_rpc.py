@@ -1,13 +1,14 @@
 """JSONL automation transport for the Python Agent."""
 
+import base64
 import json
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
-from _runtime.llm_runtime import get_rotator
-from _runtime.model_catalog import list_models
+from _runtime.llm_runtime import get_rotator, supports_native_tools
+from _runtime.model_catalog import THINKING_LEVELS, effective_thinking, model_declaration, rpc_models, thinking_efforts
 from _runtime.pi_session import pi_entry
 from _runtime.turn_control import TurnControl
 from extension_ui import use_extension_ui
@@ -15,7 +16,30 @@ from session import ChatSession
 
 
 MAX_RECORD = 1024 * 1024
-THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+MAX_IMAGE_BYTES = 2 * 1024 * 1024
+MAX_IMAGE_RECORD = MAX_RECORD + 4 * ((MAX_IMAGE_BYTES + 2) // 3 * 4)
+
+
+def prompt_images(request, agent):
+    parts = request.get("images", [])
+    if not isinstance(parts, list) or len(parts) > 4:
+        raise ValueError("Provide up to four image blocks")
+    images = []
+    for part in parts:
+        if not isinstance(part, dict) or part.get("type") != "image" or part.get("mimeType") not in (
+                "image/png", "image/jpeg", "image/gif", "image/webp"):
+            raise ValueError("Expected a PNG, JPEG, GIF or WebP image block")
+        data = part.get("data")
+        if not isinstance(data, str) or not data or len(data) > (MAX_IMAGE_BYTES + 2) // 3 * 4:
+            raise ValueError("Image data must be base64 and at most 2 MiB decoded")
+        if len(base64.b64decode(data, validate=True)) > MAX_IMAGE_BYTES:
+            raise ValueError("Image exceeds 2 MiB")
+        images.append({"mime": part["mimeType"], "data": data})
+    if images:
+        inputs = model_declaration(agent.provider, agent.model).get("input")
+        if not supports_native_tools(agent.provider, agent.model) or (inputs is not None and "image" not in inputs):
+            raise ValueError("The selected model cannot accept images")
+    return images
 
 
 def session_entry(row):
@@ -110,27 +134,50 @@ def serve(agent, source, send):
 def _serve_commands(agent, source, send, dialogs, executor):
     worker = None
     control = None
+    selected_models = [{"provider": agent.provider, "id": agent.model}]
 
     def running():
         return worker is not None and not worker.done() and not control.closed.is_set()
 
     def state():
         return {"model": {"provider": agent.provider, "id": agent.model}, "isStreaming": running(),
-                "sessionId": agent.session.session_id, "sessionName": agent.session.name,
+                "thinkingLevel": effective_thinking(thinking_efforts(agent.provider, agent.model), getattr(agent, "reasoning", None)),
+                "sessionId": agent.session.session_id, "sessionName": agent.session.latest_setting("session_info").get("name", agent.session.name),
                 "sessionFile": str(agent.session_manager.get_session_path(agent.session.name)) if agent.persist else None}
 
-    def execute(text, turn):
+    def record_settings(*settings):
+        old_head = agent.session.head
+        added = []
+        try:
+            for kind, values in settings:
+                row = agent.session.add_message("note", "")
+                row.pi_fields = {"setting": kind, **values}
+                added.append(row.id)
+            agent.save()
+        except Exception:
+            for key in added:
+                del agent.session.entries[key]
+            agent.session.head = old_head
+            raise
+
+    def select_model(provider, model):
+        level = effective_thinking(thinking_efforts(provider, model), agent.reasoning)
+        record_settings(("model_change", {"provider": provider, "modelId": model, "localSelection": True}),
+                        ("thinking_level_change", {"thinkingLevel": level}))
+        agent.provider, agent.model, agent.reasoning = provider, model, level
+
+    def execute(text, turn, images):
         try:
             with use_extension_ui(lambda fields: dialogs.request(fields, turn)):
-                agent.prompt(text, control=turn)
+                agent.prompt(text, control=turn, **({"images": images} if images else {}))
         except Exception:
             return
 
-    while line := source.readline(MAX_RECORD + 1):
+    while line := source.readline(MAX_IMAGE_RECORD + 1):
         request_id = None
         command = "parse"
         try:
-            if len(line) > MAX_RECORD or not line.endswith(b"\n"):
+            if len(line) > MAX_IMAGE_RECORD or not line.endswith(b"\n"):
                 while line and not line.endswith(b"\n"):
                     line = source.readline(MAX_RECORD + 1)
                 raise ValueError("JSONL record is too large or incomplete")
@@ -142,6 +189,9 @@ def _serve_commands(agent, source, send, dialogs, executor):
                 request_id = None
                 raise ValueError("Command id must be a string")
             command = request["type"]
+            images = prompt_images(request, agent) if command in {"prompt", "steer", "follow_up"} else []
+            if len(line) - sum(len(img["data"]) for img in images) > MAX_RECORD:
+                raise ValueError("JSONL record is too large")
             if command == "extension_ui_response":
                 dialogs.respond(request_id, request)
                 continue
@@ -151,19 +201,19 @@ def _serve_commands(agent, source, send, dialogs, executor):
             active = running()
             if command == "prompt" and not active:
                 text = request.get("message")
-                if not isinstance(text, str) or not text.strip():
+                if not isinstance(text, str) or not (text.strip() or images):
                     raise ValueError("Provide a non-empty message")
                 control = agent.new_control() if hasattr(agent, "new_control") else TurnControl()
                 send({**response, "data": {"disposition": "started"}})
-                worker = executor.submit(execute, text, control)
+                worker = executor.submit(execute, text, control, images)
                 continue
             if command in {"prompt", "steer", "follow_up"}:
                 text = request.get("message")
                 followup = command == "follow_up" or request.get("streamingBehavior") == "followUp"
                 behavior = request.get("streamingBehavior")
-                if not active or not isinstance(text, str) or not text.strip() or command == "prompt" and behavior not in {"steer", "followUp"}:
+                if not active or not isinstance(text, str) or not (text.strip() or images) or command == "prompt" and behavior not in {"steer", "followUp"}:
                     raise ValueError("An active run and an explicit queue behavior are required")
-                if not control.enqueue(text, followup=followup):
+                if not control.enqueue(text, followup=followup, images=images):
                     raise ValueError("The turn is stopping or its queue is full")
                 response["data"] = {"disposition": "queued"}
             elif command == "get_state":
@@ -171,9 +221,26 @@ def _serve_commands(agent, source, send, dialogs, executor):
             elif command == "abort":
                 if active:
                     control.stop.set()
+                    control.abort_retry()
                     dialogs.cancel()
             elif command == "clear_queue":
-                response["data"] = {"messages": control.recover() if active else []}
+                queues = control.clear_queues() if active else {"steering": [], "followUp": []}
+                response["data"] = {**queues, "messages": queues["steering"] + queues["followUp"]}
+            elif command == "abort_retry":
+                if active:
+                    control.abort_retry()
+            elif command == "set_auto_retry":
+                enabled = request.get("enabled")
+                if type(enabled) is not bool:
+                    raise ValueError("enabled must be a boolean")
+                resources = agent.orchestrator.resources
+                if resources is not None:
+                    resources.set_retry_enabled(enabled)
+                agent.auto_retry = enabled
+                if active:
+                    control.auto_retry = enabled
+                    if not enabled:
+                        control.abort_retry()
             elif active:
                 raise ValueError("Wait for agent_settled before using this command")
             elif command == "get_messages":
@@ -241,23 +308,52 @@ def _serve_commands(agent, source, send, dialogs, executor):
                 if path.suffix.lower() != ".json" or path.resolve() != expected.resolve():
                     raise ValueError("Choose a session file from the configured session directory")
                 agent.session = agent.session_manager.load_session(name)
+                chosen = agent.session.latest_setting("model_change")
+                if chosen.get("localSelection"):
+                    agent.provider, agent.model = chosen["provider"], chosen["modelId"]
+                level = agent.session.latest_setting("thinking_level_change").get("thinkingLevel")
+                agent.reasoning = effective_thinking(thinking_efforts(agent.provider, agent.model), level)
                 response["data"] = state()
+            elif command == "set_session_name":
+                name = request.get("name")
+                if not isinstance(name, str) or not name.strip():
+                    raise ValueError("Session name cannot be empty")
+                record_settings(("session_info", {"name": name.strip()}))
             elif command == "set_model":
                 provider, model = request.get("provider"), request.get("modelId")
                 if not all(isinstance(item, str) and item.strip() for item in (provider, model)):
                     raise ValueError("Provider and modelId are required")
-                agent.provider, agent.model = provider, model
+                select_model(provider, model)
                 response["data"] = state()["model"]
-            elif command == "get_available_models":
-                response["data"] = {"models": [{"provider": entry["provider"], "id": entry["model"]}
-                                               for entry in list_models(get_rotator())]}
+            elif command in {"get_available_models", "cycle_model"}:
+                current = {"provider": agent.provider, "id": agent.model}
+                if current not in selected_models:
+                    selected_models.append(current)
+                models = rpc_models(get_rotator(), selected_models)
+                if command == "get_available_models":
+                    response["data"] = {"models": models}
+                elif len(models) == 1:
+                    response["data"] = None
+                else:
+                    choice = models[(models.index(current) + 1) % len(models)]
+                    select_model(choice["provider"], choice["id"])
+                    response["data"] = {"model": choice, "thinkingLevel": agent.reasoning, "isScoped": False}
             elif command == "get_available_thinking_levels":
-                response["data"] = {"levels": THINKING_LEVELS}
-            elif command == "set_thinking_level":
-                level = request.get("level")
-                if level not in THINKING_LEVELS:
-                    raise ValueError("Unknown thinking level")
-                agent.reasoning = level
+                response["data"] = {"levels": list(thinking_efforts(agent.provider, agent.model))}
+            elif command in {"cycle_thinking_level", "set_thinking_level"}:
+                efforts = thinking_efforts(agent.provider, agent.model)
+                levels = list(efforts)
+                if command == "set_thinking_level":
+                    if request.get("level") not in THINKING_LEVELS:
+                        raise ValueError("Unknown thinking level")
+                    level = effective_thinking(efforts, request["level"])
+                else:
+                    current = effective_thinking(efforts, agent.reasoning)
+                    level = levels[(levels.index(current) + 1) % len(levels)]
+                    response["data"] = {"level": level} if len(levels) > 1 else None
+                if level != agent.reasoning:
+                    record_settings(("thinking_level_change", {"thinkingLevel": level}))
+                    agent.reasoning = level
             elif command in {"set_steering_mode", "set_follow_up_mode"}:
                 mode = request.get("mode")
                 if mode not in {"all", "one-at-a-time"}:
@@ -288,3 +384,6 @@ def _serve_commands(agent, source, send, dialogs, executor):
             if request_id is not None:
                 response["id"] = request_id
             send(response)
+    if control is not None:
+        control.auto_retry = False
+        control.abort_retry()

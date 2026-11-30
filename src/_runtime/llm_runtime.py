@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional, List, Dict, Any
 from pathlib import Path
-from _runtime.model_catalog import endpoint
+from _runtime.model_catalog import endpoint, thinking_efforts
 
 try:
     from openai import OpenAI
@@ -83,6 +83,7 @@ class GenerationProfile:
     max_output_tokens: Optional[int] = None
     structured_output: bool = False
     reasoning: Optional[str] = None
+    managed_retries: bool = False
 
 
 @dataclass(frozen=True)
@@ -203,7 +204,9 @@ def classify_exception(exc: BaseException) -> LlmErrorKind:
     if isinstance(exc, requests.Timeout) or isinstance(exc, requests.ConnectionError):
         return LlmErrorKind.TRANSIENT
 
-    status_code = getattr(exc, "status_code", None)
+    status_code = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    if exc.__class__.__name__ in {"APITimeoutError", "APIConnectionError"}:
+        return LlmErrorKind.TRANSIENT
     if getattr(exc, "code", None) == "context_length_exceeded" or (
             status_code in {400, 413, 422} and any(reason in str(exc).lower() for reason in (
                 "maximum context length", "context window", "too many input tokens", "context_length_exceeded"))):
@@ -522,6 +525,8 @@ def _generate_single_response(
     if client is None:
         client = OpenAI(api_key=api_key, base_url=base_url, timeout=_timeout_seconds())
         _OPENAI_CLIENTS[client_key] = client
+    if generation and generation.managed_retries:
+        client = client.with_options(max_retries=0)
     if native_messages is not None:
         messages = [message.wire() for message in native_messages]
     else:
@@ -534,10 +539,15 @@ def _generate_single_response(
         "messages": messages,
     }
     reasoning_model = provider_name == "openai" and selected_model.lower().startswith(("gpt-5", "o1", "o3", "o4"))
-    if not reasoning_model:
+    efforts = thinking_efforts(provider_name, selected_model)
+    if not reasoning_model and len(efforts) == 1 and "off" in efforts:
         create_args["temperature"] = generation.temperature if generation else 0
-    elif generation and generation.reasoning not in {None, "off"}:
-        create_args["reasoning_effort"] = generation.reasoning
+    elif generation and generation.reasoning is not None:
+        effort = efforts.get(generation.reasoning)
+        if efforts == {"off": None} and reasoning_model and generation.reasoning != "off":
+            effort = generation.reasoning
+        if effort:
+            create_args["reasoning_effort"] = effort
     if generation and generation.max_output_tokens is not None:
         create_args["max_completion_tokens" if reasoning_model else "max_tokens"] = generation.max_output_tokens
     if native_tools:
@@ -689,7 +699,8 @@ def invoke_llm(request: LlmRequest, *, on_delta=None, cancelled=None) -> LlmResu
                     "native_messages": request.messages, "native_tools": request.native_tools}
                 if streaming:
                     native.update(on_delta=on_delta, cancelled=cancelled)
-                if request.profile.temperature or request.profile.max_output_tokens is not None or request.profile.reasoning is not None:
+                if (request.profile.temperature or request.profile.max_output_tokens is not None
+                        or request.profile.reasoning is not None or request.profile.managed_retries):
                     native["generation"] = request.profile
                 provider_response = _generate_single_response(
                     candidate["provider"],

@@ -7,10 +7,12 @@ import os
 import re
 import shlex
 import stat
+import tempfile
 from pathlib import Path
 from uuid import uuid4
 
 from extension_ui import ExtensionUI
+from _runtime.file_lock import file_lock
 from resource_packages import PackageStore
 
 
@@ -181,6 +183,25 @@ class Resources:
                     raise ValueError(f"Invalid theme color: {key}")
                 theme[key] = value
         return theme
+
+    def set_retry_enabled(self, enabled):
+        path = self.home / "settings.json"
+        self.home.mkdir(parents=True, exist_ok=True)
+        with file_lock(self.home / ".settings.lock"):
+            data = json.loads(load_text(path)) if path.exists() else {}
+            if not isinstance(data, dict) or not isinstance(data.get("retry", {}), dict):
+                raise ValueError("Invalid retry settings")
+            data.setdefault("retry", {})["enabled"] = enabled
+            handle, temporary = tempfile.mkstemp(dir=self.home)
+            try:
+                with os.fdopen(handle, "w", encoding="utf-8") as out:
+                    json.dump(data, out, ensure_ascii=False, indent=2)
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.replace(temporary, path)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+        self.settings.setdefault("retry", {})["enabled"] = enabled
 
     def keys(self, feature, *default):
         value = self.keybindings.get(feature)

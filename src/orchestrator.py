@@ -249,7 +249,8 @@ class DPEFOrchestrator:
             options["on_delta"] = on_delta
         limit, keep = context_limits()
         auto_compact = os.getenv("CORPS_AUTO_COMPACT", "1") != "0" if control is None or control.auto_compact is None else control.auto_compact
-        profile = GenerationProfile(reasoning=control.reasoning if control is not None else None)
+        profile = GenerationProfile(reasoning=control.reasoning if control is not None else None,
+                                    managed_retries=control is not None and control.auto_retry is not None)
         last_compaction_probe = None
         recovered_overflow = False
         for step in range(self.max_steps + 1):
@@ -257,9 +258,9 @@ class DPEFOrchestrator:
             if control is not None:
                 if control.stop.is_set():
                     return CANCELLED
-                for text in control.steering():
-                    steering.append(session.add_message("user", text))
-                    messages.append(LlmMessage("user", text))
+                for text, images in (control.steering_inputs() if step else []):
+                    steering.append(session.add_message("user", text, images=list(images)))
+                    messages.append(LlmMessage("user", text, images=tuple(images)))
                     if checkpoint:
                         checkpoint()
             if step and hasattr(observer, "on_continuation"):
@@ -277,7 +278,7 @@ class DPEFOrchestrator:
                 last_compaction_probe = session.head
             request = LlmRequest(provider, model, messages, profile=profile, native_tools=available)
             try:
-                result = invoke_llm(request, **options)
+                result = self._native_response(request, options, control, observer)
             except LlmInvocationError as error:
                 if error.kind == LlmErrorKind.CANCELLED:
                     return CANCELLED
@@ -293,7 +294,8 @@ class DPEFOrchestrator:
                             checkpoint()
                         if on_delta:
                             on_delta("notice", "Context compacted. Retrying the model response once.")
-                        result = invoke_llm(LlmRequest(provider, model, messages, profile=profile, native_tools=available), **options)
+                        result = self._native_response(LlmRequest(provider, model, messages, profile=profile,
+                                                                 native_tools=available), options, control, observer)
                     elif result is None:
                         return "Model context exceeded its limit. Shorten the current request."
                 except LlmInvocationError as error:
@@ -347,6 +349,37 @@ class DPEFOrchestrator:
             if hasattr(observer, "on_tool_turn_end"):
                 observer.on_tool_turn_end()
         raise RuntimeError("Agent tool loop did not terminate")
+
+    def _native_response(self, request, options, control, observer):
+        # Retry only this provider request. Earlier tool calls and receipts have already been checkpointed.
+        attempt = 0
+        notify = getattr(observer, "on_retry", lambda event: None)
+        while True:
+            try:
+                result = invoke_llm(request, **options)
+            except LlmInvocationError as error:
+                transient = error.kind in {LlmErrorKind.TRANSIENT, LlmErrorKind.RATE_LIMIT}
+                if not (control and control.auto_retry and transient and attempt < control.max_retries):
+                    if attempt:
+                        notify({"type": "auto_retry_end", "success": False, "attempt": attempt, "finalError": error.kind.value})
+                    raise
+                delay = min(60000, control.retry_delay_ms * 2 ** attempt)
+                attempt += 1
+                control.begin_retry()
+                try:
+                    notify({"type": "auto_retry_start", "attempt": attempt, "maxAttempts": control.max_retries,
+                            "delayMs": delay, "errorMessage": error.kind.value})
+                    control.retry_wait.wait(delay / 1000)
+                finally:
+                    proceed = control.finish_retry_wait()
+                if not proceed:
+                    notify({"type": "auto_retry_end", "success": False, "attempt": attempt, "finalError": "Retry cancelled"})
+                    raise LlmInvocationError("Retry cancelled", LlmErrorKind.CANCELLED) from error
+                notify({"type": "retry_attempt"})
+                continue
+            if attempt:
+                notify({"type": "auto_retry_end", "success": True, "attempt": attempt})
+            return result
 
     def _native_action(self, call, indexed):
         if call.name != "dispatch_tool" or len(call.arguments)>32768:

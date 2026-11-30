@@ -142,6 +142,11 @@ class ChatSession:
         self.name = new_name
         return self
 
+    def latest_setting(self, kind):
+        rows = self.entries.values() if kind == "session_info" else self.messages
+        return next((row.pi_fields for row in reversed(rows) if row.role == "note"
+                     and row.pi_fields.get("setting") == kind), {})
+
     def to_dict(self):
         return {
             "name": self.name,

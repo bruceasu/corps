@@ -43,6 +43,14 @@ python src/main.py --mode rpc --no-session --no-mcp
 
 `/usage` 显示整个会话各分支已记录的输入、输出、缓存、总 token 数及费用。括号显示提供该数字的助手消息数。供应商省略的值显示为 `unreported`。RPC 客户端可用 `get_session_stats` 读取同一组统计。
 
+### RPC 图片、会话控制与重试
+
+`prompt`、`steer` 和 `follow_up` 接受 Pi 格式的 `images` 数组。每项包含 `type: "image"`、`mimeType` 和 base64 字符串 `data`。支持 PNG、JPEG、GIF、WebP，每条消息最多 4 张，解码后每张不超过 2 MiB。只发图片时把 `message` 设为 `""`。队列中的图片随所属消息交给模型，`clear_queue` 返回已移除消息的文字并清除其附件。
+
+`set_session_name` 设置显示名称，原会话名仍用于 `--session`。用 `cycle_model` 在运行时选用的模型和已配置的候选模型间切换，用 `cycle_thinking_level` 切换当前模型支持的推理级别。只有一个选择时，循环命令返回 `null`。自定义兼容模型可在 `models.json` 的模型项声明 `input`、`reasoning` 和 `thinkingLevelMap`。重新打开会话会恢复本地 RPC 选择的模型；启动参数可显式覆盖。
+
+原生 RPC 模型请求遇到临时错误或限流时默认最多重试 3 次，等待 2、4、8 秒。客户端可监听 `auto_retry_start` 与 `auto_retry_end`，在等待期间发送 `abort_retry`。已完成的工具回执会随重试请求发给模型。`set_auto_retry` 把开关保存到个人 `settings.json` 的 `retry.enabled`，同处的 `maxRetries` 和 `baseDelayMs` 控制次数和间隔。
+
 ### Python 扩展
 
 将下面的文件保存为 `.corps/extensions/confirm_write.py`，在该项目下运行 `python src/main.py --trust-project`。模型请求 `write-file` 时，扩展会在原有工具权限检查之前询问用户。

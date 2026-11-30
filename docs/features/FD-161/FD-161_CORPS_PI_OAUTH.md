@@ -1,7 +1,7 @@
 # FD-161: corps 补齐 pi 的 OAuth、包生态与协议兼容
 
 **Status:** In Progress
-**Revision:** 6
+**Revision:** 7
 **Priority:** Medium
 **Evidence policy:** Markdown
 **Review policy:** Independent
@@ -19,13 +19,17 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 
 ## Verification
 
-- 本轮在隔离目录设置 `CORPS_PI_CHECKOUT` 后运行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli`。46 项通过，其中包括 Pi 与 corps 的多工具成功、单项失败和取消对照，以及会话选择、图片草稿和用量记录。14 个变更 Python 文件通过内存编译。
+- Revision 7 在临时 Pi 源码副本安装锁定的依赖并校验模型目录的 SHA-256。设置 `CORPS_PI_CHECKOUT` 和 `PYTHONPATH=src;src/tests`，执行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli`，54 项通过。覆盖回环模型接收图片、超过 1 MiB 的纯图片输入、取消队列、模型控制、跨进程恢复、重试次数和事件顺序。11 个变更 Python 文件通过内存编译。模型响应和 HTTP 503 均由本机测试服务产生。
+- Revision 6 的同组回归通过 46 项，包括 Pi 与 corps 的多工具成功、单项失败和取消对照，以及会话选择、图片草稿和用量记录。14 个变更 Python 文件通过内存编译。
 
 - 先使用本地合成流、隔离配置及本机进程。真实账户登录、下载包和发布使用单独授权。
 - 项目归属及语言已确认。后续设计、实现和验收在独立的 `corps` 仓库进行。现有 npm 扩展的二进制或源码兼容不属于本设计。
 - %% NEEDS_INPUT: 真实 OAuth 和模型协议验收依赖目标服务的测试账号和调用授权。先完成不依赖真实凭据的协议与本地实现。
 
 ## 当前进度
+
+- 1.3 在相同回环服务上运行 Pi 1.0.2 与 Python RPC 客户端对照。逐条比对首次提问、插话和后续消息的图片字节，验证清空队列释放附件。模型实际收到切换后的模型 ID 与推理参数。设置显示名称后，原会话 ID、文件路径及重新打开后的名称均已核对。
+- 1.3 原生回合按单次模型请求重试。工具成功和失败回执先保存，再发送模型请求。回环服务在收到两份回执后注入 HTTP 503，对照重试成功、等待时取消及停用重试三条路径；成功路径两次请求的消息完全相同，三条路径的工具均各执行一次。已核对重试与 Agent 开始、结束、稳定事件的次序。模型目录的供应商完整描述、完整 RPC 事件载荷与真实账号验收仍待完成。
 
 - 1.3 多工具回合通过同一个 RPC 客户端对照本机 Pi 1.0.2 与 corps。回环模型在一条回复中要求读取两个临时文件。两个 CLI 都把成功内容与缺失文件错误按原调用 ID 交回模型，为每个调用发送结束事件和工具消息，并在下一次回复结束或取消时保留第一回合的结果。corps 在完整解析调度参数后发出工具参数事件，按声明顺序执行。Windows 下，经编排器启动的外部工具使用独立标准输入。
 - 1.3 终端接入可筛选的会话选择器、草稿剪贴板图片及 `/usage`。原生模型回合按助手消息保存已报告的用量，RPC 统计覆盖整个会话，分别给出每个数字的报告覆盖数。终端用例使用隔离会话、真实提示输入与合成图片。真实系统剪贴板、各平台键位和供应商账单仍待验收。

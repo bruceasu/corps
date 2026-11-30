@@ -82,6 +82,10 @@ def start_agent(args, parser):
         manager.get_session_path(args.name)
         session = ChatSession(args.name)
 
+    if loaded and not (args.provider or args.model):
+        chosen = session.latest_setting("model_change")
+        if chosen.get("localSelection"):
+            provider, model = chosen["provider"], chosen["modelId"]
     mode = args.output_mode or ("text" if args.print_mode else None)
     if mode is None:
         from chat import ChatCli
