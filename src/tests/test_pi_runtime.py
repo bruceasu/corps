@@ -91,8 +91,10 @@ class PiRuntimeTest(unittest.TestCase):
                 out = subprocess.run(cmd + extra, cwd=root, env=env, input=payload.encode(), capture_output=True,
                                      timeout=10, check=True)
                 records = [json.loads(line) for line in out.stdout.splitlines()]
-                self.assertTrue(all(r["success"] for r in records), records)
-                return records
+                replies = [r for r in records if r["type"] == "response"]
+                self.assertEqual([r["command"] for r in replies], [cmd["type"] for cmd in commands])
+                self.assertTrue(all(r["success"] for r in replies), records)
+                return replies
             run(["--provider", "fixture-api", "--model", "one"], {"type": "set_session_name", "name": "My review"},
                 {"type": "set_model", "provider": "fixture-api", "modelId": "two"},
                 {"type": "set_thinking_level", "level": "high"}, {"type": "set_auto_retry", "enabled": False})
@@ -166,7 +168,9 @@ class PiRuntimeTest(unittest.TestCase):
 
             control = agent.new_control()
             control.auto_compact = True
-            with patch("orchestrator.compact", return_value=True) as compact, patch("orchestrator.invoke_llm", side_effect=reply):
+            agent.session.add_message("user", "earlier request")
+            agent.session.add_message("assistant", "earlier reply")
+            with patch("_runtime.context.summarize", return_value="summary") as compact, patch("orchestrator.invoke_llm", side_effect=reply):
                 self.assertEqual(agent.prompt("go", control=control), "second")
             compact.assert_called_once()
             ended = [e["message"] for e in events if e["type"] == "turn_end"]
@@ -505,6 +509,49 @@ class PiRuntimeTest(unittest.TestCase):
             manager.save_session(ChatSession("old"))
             with self.assertRaises(FileExistsError):
                 manager.unarchive_session("old")
+
+    def test_compaction_checkpoint_failure_reports_idle_and_restores_history(self):
+        session = ChatSession("checkpoint")
+        session.add_message("user", "first")
+        session.add_message("assistant", "reply")
+        session.add_message("user", "second")
+        before = session.to_dict()
+        observed = []
+        with patch("_runtime.context.summarize", return_value="summary"), self.assertRaises(OSError):
+            compact(session, "openai", "fixture", keep=1, reason="overflow",
+                    emit=lambda event: observed.append((session.compacting, event)),
+                    checkpoint=Mock(side_effect=OSError("checkpoint failed")))
+        self.assertEqual(session.to_dict(), before)
+        self.assertEqual(observed, [
+            (True, {"type": "compaction_start", "reason": "overflow"}),
+            (False, {"type": "compaction_end", "reason": "overflow", "aborted": False, "willRetry": False,
+                     "errorMessage": "Context overflow recovery failed: checkpoint failed"})])
+
+    def test_threshold_save_failure_preserves_completed_answer(self):
+        from agent import Agent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            events = []
+            agent = Agent("openai", "fixture", knowledge_dir=Path(tmp) / "knowledge",
+                          session_manager=SessionManager(Path(tmp) / "sessions"), emit=events.append)
+            agent.session.add_message("user", "earlier request")
+            agent.session.add_message("assistant", "earlier answer")
+            save = agent.save
+            def checkpoint():
+                if agent.session.entries[agent.session.head].role == "compaction":
+                    raise OSError("checkpoint failed")
+                save()
+            reply = LlmResult("answer", "openai", "fixture", 1, "stop", usage={"total_tokens": 100000})
+            with patch.object(agent, "save", side_effect=checkpoint), patch("orchestrator.invoke_llm", return_value=reply), \
+                    patch("_runtime.context.summarize", return_value="summary"):
+                self.assertEqual(agent.prompt("go"), "answer")
+            end, = [e for e in events if e["type"] == "compaction_end"]
+            self.assertNotIn("result", end)
+            self.assertEqual(end["errorMessage"], "Auto-compaction failed: checkpoint failed")
+            self.assertEqual(events[-1]["type"], "agent_settled")
+            saved = agent.session_manager.load_session(agent.session.name)
+            self.assertEqual(saved.head, agent.session.head)
+            self.assertEqual(saved.entries[saved.head].content, "answer")
 
     def test_failed_compaction_keeps_history(self):
         session = ChatSession("original")

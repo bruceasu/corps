@@ -3,7 +3,7 @@
 import json
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from uuid import uuid4
 
 from _runtime.bash_command import BashCommand
@@ -128,7 +128,7 @@ def serve(agent, source, send):
 def _serve_commands(agent, source, send, dialogs, executor, shells):
     worker = None
     control = None
-    manual_compaction = False
+    manual_compaction = None
     state_lock = Lock()
     bash_commands = set()
     pending_bash = []
@@ -138,8 +138,8 @@ def _serve_commands(agent, source, send, dialogs, executor, shells):
 
     def state():
         active = running()
-        data = {"isStreaming": active,
-                "isCompacting": manual_compaction or agent.session.compacting,
+        data = {"isStreaming": active and not (agent.session.compacting and getattr(agent, "_run_ended", False)),
+                "isCompacting": manual_compaction is not None or agent.session.compacting,
                 "steeringMode": getattr(agent, "steering_mode", "one-at-a-time"),
                 "followUpMode": getattr(agent, "followup_mode", "one-at-a-time"),
                 "autoCompactionEnabled": auto_compaction_enabled(getattr(agent, "auto_compact", None)),
@@ -170,10 +170,13 @@ def _serve_commands(agent, source, send, dialogs, executor, shells):
             raise
 
     def select_model(provider, model):
+        previous = agent.reasoning
         level = effective_thinking(thinking_efforts(provider, model), agent.reasoning)
         record_settings(("model_change", {"provider": provider, "modelId": model, "localSelection": True}),
                         ("thinking_level_change", {"thinkingLevel": level}))
         agent.provider, agent.model, agent.reasoning = provider, model, level
+        if level != previous:
+            send({"type": "thinking_level_changed", "level": level})
 
     def save_bash(session, message, result):
         head = session.head
@@ -227,17 +230,28 @@ def _serve_commands(agent, source, send, dialogs, executor, shells):
             with state_lock:
                 flush_bash()
 
-    def run_compaction(instructions, response):
+    def run_compaction(instructions, response, cancel):
         nonlocal manual_compaction
+        ended = None
+
+        def report(event):
+            nonlocal ended
+            if event["type"] == "compaction_end":
+                ended = event
+            else:
+                send(event)
+
         try:
-            summary = agent.compact(instructions)
-            response["data"] = {"compaction": summary.to_dict() if summary else None}
+            summary = agent.compact(instructions, cancelled=cancel.is_set, report=report)
+            response["data"] = {**ended["result"], "compaction": summary.to_dict()}
         except Exception as error:
             response.update(success=False, error=str(error))
         finally:
             with state_lock:
-                manual_compaction = False
+                manual_compaction = None
                 flush_bash()
+                if ended:
+                    send(ended)
                 send(response)
 
     def handle(line):
@@ -275,6 +289,10 @@ def _serve_commands(agent, source, send, dialogs, executor, shells):
             if command == "get_available_models":
                 send({**response, "data": {"models": rpc_models(agent.provider, agent.model)}})
                 return
+            if manual_compaction and command == "abort":
+                manual_compaction.set()
+                send(response)
+                return
             if manual_compaction and command != "abort_bash":
                 raise ValueError("Wait for the current compaction to finish")
             if command == "bash":
@@ -301,6 +319,7 @@ def _serve_commands(agent, source, send, dialogs, executor, shells):
                 if not isinstance(text, str) or not (text.strip() or images):
                     raise ValueError("Provide a non-empty message")
                 control = agent.new_control() if hasattr(agent, "new_control") else TurnControl()
+                control.queue_event = send
                 send({**response, "data": {"disposition": "started"}})
                 worker = executor.submit(execute, text, control, images)
                 return
@@ -320,6 +339,8 @@ def _serve_commands(agent, source, send, dialogs, executor, shells):
                     dialogs.cancel()
             elif command == "clear_queue":
                 queues = control.clear_queues() if active else {"steering": [], "followUp": []}
+                if not active:
+                    send({"type": "queue_update", **queues})
                 response["data"] = {**queues, "messages": queues["steering"] + queues["followUp"]}
             elif command == "abort_retry":
                 if active:
@@ -413,6 +434,7 @@ def _serve_commands(agent, source, send, dialogs, executor, shells):
                 if not isinstance(name, str) or not name.strip():
                     raise ValueError("Session name cannot be empty")
                 record_settings(("session_info", {"name": name.strip()}))
+                send({"type": "session_info_changed", "name": name.strip()})
             elif command == "set_model":
                 provider, model = request.get("provider"), request.get("modelId")
                 if not all(isinstance(item, str) and item.strip() for item in (provider, model)):
@@ -448,6 +470,7 @@ def _serve_commands(agent, source, send, dialogs, executor, shells):
                 if level != agent.reasoning:
                     record_settings(("thinking_level_change", {"thinkingLevel": level}))
                     agent.reasoning = level
+                    send({"type": "thinking_level_changed", "level": level})
             elif command in {"set_steering_mode", "set_follow_up_mode"}:
                 mode = request.get("mode")
                 if mode not in {"all", "one-at-a-time"}:
@@ -462,8 +485,8 @@ def _serve_commands(agent, source, send, dialogs, executor, shells):
                 resources = agent.orchestrator.resources
                 response["data"] = {"commands": resources.list_commands() if resources is not None else []}
             elif command == "compact":
-                manual_compaction = True
-                executor.submit(run_compaction, request.get("customInstructions", ""), response)
+                manual_compaction = Event()
+                executor.submit(run_compaction, request.get("customInstructions", ""), response, manual_compaction)
                 return
             elif command == "export_html":
                 path = Path(request.get("outputPath", "")).expanduser()
@@ -485,6 +508,8 @@ def _serve_commands(agent, source, send, dialogs, executor, shells):
                 handle(line)
     finally:
         with state_lock:
+            if manual_compaction:
+                manual_compaction.set()
             for job in bash_commands:
                 job.abort()
             if control is not None:

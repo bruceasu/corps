@@ -1,6 +1,7 @@
 import json
 import re
 from enum import Enum
+from functools import partial
 from typing import Any, Dict, List, Optional, Set, Callable
 from pathlib import Path
 from uuid import uuid4
@@ -274,11 +275,10 @@ class DPEFOrchestrator:
             available = (declaration,) if step < self.max_steps else ()
             if session.head != last_compaction_probe and auto_compact and estimated_tokens(messages) > limit:
                 try:
-                    if compact(session, provider, model, keep=keep, cancelled=options.get("cancelled")):
+                    if compact(session, provider, model, keep=keep, cancelled=options.get("cancelled"),
+                               reason="threshold", emit=getattr(observer, "emit", None), checkpoint=checkpoint):
                         messages = [LlmMessage("system", rules), *self._native_history(session, provider)]
-                        if checkpoint:
-                            checkpoint()
-                except (LlmInvocationError, RuntimeError) as error:
+                except (OSError, RuntimeError):
                     if on_delta:
                         on_delta("notice", "Context compaction was unavailable. The saved history is intact.")
                 last_compaction_probe = session.head
@@ -294,12 +294,14 @@ class DPEFOrchestrator:
             if auto_compact and not recovered_overflow and (result is None or result.finish_reason == "length" and not result.tool_calls):
                 recovered_overflow = True
                 try:
-                    if compact(session, provider, model, keep=max(1, keep // 2), cancelled=options.get("cancelled")):
+                    report = getattr(observer, "emit", None)
+                    if hasattr(observer, "on_context_compaction"):
+                        report = partial(observer.on_context_compaction, overflow_error=result is None)
+                    if compact(session, provider, model, keep=max(1, keep // 2), cancelled=options.get("cancelled"),
+                               reason="overflow", emit=report, checkpoint=checkpoint):
                         messages = [LlmMessage("system", rules), *self._native_history(session, provider)]
-                        if checkpoint:
-                            checkpoint()
-                        if hasattr(observer, "on_context_retry"):
-                            observer.on_context_retry(result is None)
+                        if control is not None and control.stop.is_set():
+                            return CANCELLED
                         if on_delta:
                             on_delta("notice", "Context compacted. Retrying the model response once.")
                         result = self._native_response(LlmRequest(provider, model, messages, profile=profile,

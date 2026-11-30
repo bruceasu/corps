@@ -1,7 +1,7 @@
 # FD-161: corps 补齐 pi 的 OAuth、包生态与协议兼容
 
 **Status:** In Progress
-**Revision:** 10
+**Revision:** 11
 **Priority:** Medium
 **Evidence policy:** Markdown
 **Review policy:** Independent
@@ -19,6 +19,9 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 
 ## Verification
 
+- Revision 11 最终回归执行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli`，71 项全部通过。7 个变更的 Python 文件通过内存编译。
+- Revision 11 在 Windows 用同一客户端驱动 Pi 1.0.2 与 corps 的真实 RPC 进程。回环模型覆盖批量插话、相同文字分属两个队列、清空队列、会话改名和模型切换时推理级别回落。两端逐项对照手动压缩成功、重复压缩、取消后再次压缩，以及阈值、长度截断和 HTTP 400 上下文溢出的回合顺序。另以 Python 用例核对摘要保存失败后分支和已完成回复仍可读取。模型输入与用量均为测试数据。
+
 - Revision 10 最终回归命令为 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli`，66 项全部通过。
 - Revision 10 在 Windows 使用相同 RPC 客户端、同一个回环模型端点和隔离会话驱动 Pi 1.0.2 与 corps。对照正常回复、推理与文字分块、双工具调用、流中取消和输出长度截断。验收逐项检查消息事件顺序、区块索引、最终回复、调用 ID、缓存读写及分段费率。两端通过 `get_last_assistant_text` 均可读回取消前已收到的文字。另以 Python 用例验证工具批次取消后余下调用返回错误，以及压缩后重试会开始独立的回复。七个变更的 Python 文件通过内存编译。模型用量和费率均来自测试数据。
 
@@ -32,6 +35,8 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 - %% NEEDS_INPUT: 真实 OAuth 和模型协议验收依赖目标服务的测试账号和调用授权。先完成不依赖真实凭据的协议与本地实现。
 
 ## 当前进度
+
+- 1.3 已对照队列更新、会话改名、有效推理级别变化、手动压缩和自动压缩的 RPC 通知。每条排队消息开始前按次序更新两个队列。模型回复报告的用量达到阈值时，在当前回合结束后压缩。corps 同时保留发送请求前的本地长度检查，过长输入可先触发压缩。压缩失败会保留原分支。手动取消在进行中的模型调用到达取消检查点后生效。真实供应商的网络取消延迟待验收。接下来继续核对终端与扩展 UI 的交互及取消行为。
 
 - 1.3 补齐流式助手回复和多工具回执的 RPC 事件。客户端可按索引组装区块，通过 `usage` 读取当前用量，并在最终消息读取兼容端点返回的响应 ID 与停止原因。工具参数在完整解析后才公开，corps 按顺序执行工具。推理文字只随当前回合发送，历史仍沿用原有的记录字段。下一步对照队列变化、压缩起止及会话设置变更的通知，随后继续核对终端与扩展 UI。
 

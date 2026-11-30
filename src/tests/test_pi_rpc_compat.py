@@ -71,12 +71,14 @@ class RpcClient:
             raise AssertionError(self.errors.read().decode(errors="replace")[:1200])
         return record
 
-    def request(self, kind, **fields):
+    def request(self, kind, *, on_event=None, **fields):
         self.send(kind, **fields)
         while True:
             record = self.next()
             if record.get("id") == kind and record["type"] == "response":
                 return record
+            if on_event:
+                on_event(record)
 
     def close(self):
         self.process.stdin.close()
@@ -119,7 +121,8 @@ def fixture_endpoint(read_paths=(), inspect_request=None, *, deltas=None, usage=
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(json.dumps({"error": {"message": f"{status} Service Unavailable", "type": "server_error"}}).encode())
+                message = "This model's maximum context length is 32768 tokens" if status == 400 else f"{status} Service Unavailable"
+                self.wfile.write(json.dumps({"error": {"message": message, "type": "server_error"}}).encode())
                 return
             if not body.get("stream"):
                 self.send_response(200)
@@ -160,7 +163,7 @@ def fixture_endpoint(read_paths=(), inspect_request=None, *, deltas=None, usage=
                     if paused:
                         awaiting_abort.set()
                         release.wait(timeout=8)
-                    chunk({}, finish)
+                    chunk({}, finish(body) if callable(finish) else finish)
                 report = {"id": "offline", "object": "chat.completion.chunk", "created": 1, "model": "fixture",
                           "choices": [], "usage": usage or {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}}
                 self.wfile.write(("data: " + json.dumps(report) + "\n\n").encode())
@@ -357,6 +360,40 @@ class LivePiRpcTest(unittest.TestCase):
                 snapshots.append((models, state))
             self.assertEqual(*snapshots)
 
+    def test_queue_snapshots_precede_acknowledgment_and_each_delivered_message(self):
+        with ExitStack() as stack:
+            url, waiting, release = stack.enter_context(fixture_endpoint())
+            for client in self.clients(stack, url, settings={"steeringMode": "all"}):
+                def queue_command(kind, steering, follow_up, **fields):
+                    events = []
+                    reply = client.request(kind, on_event=events.append, **fields)
+                    self.assertTrue(reply["success"], reply)
+                    self.assertEqual([e for e in events if e["type"] == "queue_update"],
+                                     [{"type": "queue_update", "steering": steering, "followUp": follow_up}])
+
+                waiting.clear()
+                release.clear()
+                queue_command("clear_queue", [], [])
+                client.send("prompt", message="pause fixture")
+                try:
+                    self.assertTrue(waiting.wait(10))
+                    queue_command("follow_up", [], ["discard"], message="discard")
+                    queue_command("clear_queue", [], [])
+                    queue_command("steer", ["one"], [], message="one")
+                    queue_command("steer", ["one", "two"], [], message="two")
+                    queue_command("follow_up", ["one", "two"], ["one"], message="one")
+                finally:
+                    release.set()
+                delivery = []
+                for event in client.until_settled():
+                    if event["type"] == "queue_update":
+                        delivery.append((event["steering"], event["followUp"]))
+                    if event["type"] == "message_start" and event["message"]["role"] == "user":
+                        parts = event["message"]["content"]
+                        delivery.append(parts if isinstance(parts, str) else "".join(p["text"] for p in parts))
+                self.assertEqual(delivery, [(["two"], ["one"]), "one", ([], ["one"]), "two", ([], []), "one"])
+                self.assertEqual(client.request("get_state")["data"]["pendingMessageCount"], 0)
+
     def test_builtin_model_catalog_uses_offline_provider_definitions(self):
         with ExitStack() as stack:
             providers = {"openai", "groq", "anthropic", "deepseek", "gemini"}
@@ -400,7 +437,10 @@ class LivePiRpcTest(unittest.TestCase):
                 client.send("compact")
                 try:
                     self.assertTrue(waiting.wait(10))
-                    state = client.request("get_state")["data"]
+                    events = []
+                    state = client.request("get_state", on_event=events.append)["data"]
+                    self.assertEqual([e for e in events if e["type"].startswith("compaction_")],
+                                     [{"type": "compaction_start", "reason": "manual"}])
                     self.assertTrue(state["isCompacting"])
                     self.assertFalse(state["isStreaming"])
                     self.assertEqual(state["messageCount"], before)
@@ -411,13 +451,27 @@ class LivePiRpcTest(unittest.TestCase):
                     release.set()
                 while True:
                     event = client.next()
+                    events.append(event)
                     if event.get("command") == "compact":
                         self.assertTrue(event["success"], event)
                         break
+                end, = [e for e in events if e["type"] == "compaction_end"]
+                self.assertEqual((end["reason"], end["aborted"], end["willRetry"]), ("manual", False, False))
+                result = end["result"]
+                self.assertTrue(result["summary"])
+                self.assertIn(result["firstKeptEntryId"], [r["id"] for r in rows])
+                self.assertGreater(result["tokensBefore"], result["estimatedTokensAfter"])
+                self.assertEqual({k: event["data"][k] for k in result}, result)
                 after = client.request("get_state")["data"]
                 self.assertFalse(after["isCompacting"])
                 self.assertLess(after["messageCount"], before)
                 self.assertEqual(after["messageCount"], len(client.request("get_messages")["data"]["messages"]))
+                failed = []
+                self.assertFalse(client.request("compact", on_event=failed.append)["success"])
+                self.assertEqual([e for e in failed if e["type"].startswith("compaction_")], [
+                    {"type": "compaction_start", "reason": "manual"},
+                    {"type": "compaction_end", "reason": "manual", "aborted": False, "willRetry": False,
+                     "errorMessage": "Compaction failed: Already compacted"}])
 
     def test_automatic_compaction_is_visible_during_a_python_turn(self):
         with ExitStack() as stack:
@@ -432,12 +486,93 @@ class LivePiRpcTest(unittest.TestCase):
             client.send("prompt", message="evaluate " * 1100)
             try:
                 self.assertTrue(waiting.wait(10))
-                state = client.request("get_state")["data"]
+                events = []
+                state = client.request("get_state", on_event=events.append)["data"]
                 self.assertTrue(state["isStreaming"] and state["isCompacting"])
             finally:
                 release.set()
-            client.until_settled()
+            events.extend(client.until_settled())
+            notices = [e for e in events if e["type"].startswith("compaction_")]
+            self.assertEqual([e["type"] for e in notices], ["compaction_start", "compaction_end"])
+            self.assertEqual([e["reason"] for e in notices], ["threshold", "threshold"])
+            self.assertFalse(notices[1]["aborted"] or notices[1]["willRetry"])
+            self.assertIn("result", notices[1])
             self.assertFalse(client.request("get_state")["data"]["isCompacting"])
+
+    def test_abort_manual_compaction_leaves_the_branch_available(self):
+        with ExitStack() as stack:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            rows = branch_fixture(root)
+            for i in range(4):
+                rows.append({**rows[-1], "id": f"turn{i}", "parentId": rows[-1]["id"],
+                             "message": {**rows[-1]["message"], "content": "prior work " * 200}})
+            waiting, release = threading.Event(), threading.Event()
+            def pause(_):
+                waiting.set()
+                release.wait(10)
+            url, _, _ = stack.enter_context(fixture_endpoint(inspect_request=pause))
+            for client in self.clients(stack, url, root=root, records=rows, settings={"compaction": {"keepRecentTokens": 32}},
+                                       extra_env={"CORPS_CONTEXT_KEEP": "32"}):
+                waiting.clear()
+                release.clear()
+                before = client.request("get_messages")["data"]
+                client.send("compact")
+                events = []
+                try:
+                    self.assertTrue(waiting.wait(10))
+                    client.send("abort")
+                    client.request("get_state", on_event=events.append)
+                finally:
+                    release.set()
+                while not {"abort", "compact"}.issubset({e.get("command") for e in events}):
+                    events.append(client.next())
+                self.assertEqual([e for e in events if e["type"].startswith("compaction_")], [
+                    {"type": "compaction_start", "reason": "manual"},
+                    {"type": "compaction_end", "reason": "manual", "aborted": True, "willRetry": False}])
+                self.assertFalse(next(e for e in events if e.get("command") == "compact")["success"])
+                self.assertFalse(client.request("get_state")["data"]["isCompacting"])
+                self.assertEqual(client.request("get_messages")["data"], before)
+                self.assertTrue(client.request("compact")["success"])
+
+    def test_automatic_compaction_events_for_threshold_and_recovery(self):
+        for scenario in ("threshold", "length", "context_error"):
+            reason = "threshold" if scenario == "threshold" else "overflow"
+            with self.subTest(scenario=scenario), ExitStack() as stack:
+                first_reply = True
+                def fail_once(body):
+                    nonlocal first_reply
+                    if first_reply and scenario == "context_error":
+                        first_reply = False
+                        return 400
+
+                def finish(body):
+                    nonlocal first_reply
+                    if first_reply and scenario == "length":
+                        first_reply = False
+                        return "length"
+                    return "stop"
+                url, _, _ = stack.enter_context(fixture_endpoint(inspect_request=fail_once, finish=finish, usage={
+                    "prompt_tokens": 19000, "completion_tokens": 2, "total_tokens": 19002}))
+                spec = {"keepRecentTokens": 32, "reserveTokens": 16000 if reason == "threshold" else 256}
+                env = {"CORPS_CONTEXT_KEEP": "32", "CORPS_CONTEXT_RESERVE": str(spec["reserveTokens"])}
+                for client in self.clients(stack, url, settings={"compaction": spec}, extra_env=env):
+                    first_reply = True
+                    client.send("prompt", message="evaluate " * 40)
+                    events = client.until_settled()
+                    notices = [e for e in events if e["type"].startswith("compaction_")]
+                    self.assertEqual([(e["type"], e["reason"]) for e in notices],
+                                     [("compaction_start", reason), ("compaction_end", reason)])
+                    self.assertEqual(notices[1]["willRetry"], reason == "overflow")
+                    self.assertFalse(notices[1]["aborted"])
+                    self.assertIn("firstKeptEntryId", notices[1]["result"])
+                    lifecycle = [e["type"] for e in events if e["type"] in ("agent_start", "turn_start", "turn_end", "agent_end",
+                                                                            "compaction_start", "compaction_end", "agent_settled")]
+                    turn = ["agent_start", "turn_start", "turn_end", "agent_end"]
+                    self.assertEqual(lifecycle, turn + ["compaction_start", "compaction_end"] +
+                                     (turn if reason == "overflow" else []) + ["agent_settled"])
+                    if reason == "overflow":
+                        first_stop = "length" if scenario == "length" else "error"
+                        self.assertEqual([e["message"]["stopReason"] for e in events if e["type"] == "turn_end"], [first_stop, "stop"])
 
     def test_reopen_images_receipts_and_branches_in_real_clients(self):
         import base64
@@ -612,9 +747,17 @@ class LivePiRpcTest(unittest.TestCase):
             url, _, _ = stack.enter_context(fixture_endpoint(inspect_request=bodies.append))
             specs = [{"id": "fixture-thinker", "reasoning": True, "thinkingLevelMap": {"minimal": None}}]
             for client in self.clients(stack, url, extra_models=specs):
+                def setting(kind, expected, **fields):
+                    events = []
+                    response = client.request(kind, on_event=events.append, **fields)
+                    self.assertEqual([e for e in events if e["type"] in ("session_info_changed", "thinking_level_changed")], expected)
+                    return response
+
                 before = client.request("get_state")["data"]
-                self.assertTrue(client.request("set_session_name", name="  Bug triage  ")["success"])
-                self.assertFalse(client.request("set_session_name", name="  ")["success"])
+                title = [{"type": "session_info_changed", "name": "Bug triage"}]
+                self.assertTrue(setting("set_session_name", title, name="  Bug triage  ")["success"])
+                self.assertTrue(setting("set_session_name", title, name="Bug triage")["success"])
+                self.assertFalse(setting("set_session_name", [], name="  ")["success"])
                 state = client.request("get_state")["data"]
                 self.assertEqual((state["sessionId"], state["sessionFile"], state["sessionName"]),
                                  (before["sessionId"], before["sessionFile"], "Bug triage"))
@@ -624,12 +767,13 @@ class LivePiRpcTest(unittest.TestCase):
                 self.assertFalse(next_model["isScoped"])
                 self.assertTrue(client.request("set_thinking_level", level="off")["success"])
                 self.assertEqual(client.request("get_available_thinking_levels")["data"]["levels"], ["off", "low", "medium", "high"])
-                self.assertEqual(client.request("cycle_thinking_level")["data"]["level"], "low")
+                self.assertEqual(setting("cycle_thinking_level", [{"type": "thinking_level_changed", "level": "low"}])["data"]["level"], "low")
+                self.assertTrue(setting("set_thinking_level", [], level="low")["success"])
                 client.send("prompt", message="check switched model")
                 client.until_settled()
                 self.assertEqual(bodies[-1]["model"], "fixture-thinker")
                 self.assertEqual(bodies[-1]["reasoning_effort"], "low")
-                self.assertEqual(client.request("cycle_model")["data"]["model"]["id"], "fixture")
+                self.assertEqual(setting("cycle_model", [{"type": "thinking_level_changed", "level": "off"}])["data"]["model"]["id"], "fixture")
                 self.assertTrue(client.request("new_session")["success"])
                 self.assertTrue(client.request("switch_session", sessionPath=before["sessionFile"])["success"])
                 reopened = client.request("get_state")["data"]

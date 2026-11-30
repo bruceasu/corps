@@ -2,7 +2,9 @@
 
 import os
 
-from _runtime.llm_runtime import LlmMessage, LlmRequest, invoke_llm
+from _runtime.assistant_events import event_usage
+from _runtime.llm_runtime import LlmErrorKind, LlmInvocationError, LlmMessage, LlmRequest, check_cancelled, invoke_llm
+from _runtime.model_catalog import rpc_model
 
 
 def estimated_tokens(entries):
@@ -22,7 +24,7 @@ def auto_compaction_enabled(setting):
     return os.getenv("CORPS_AUTO_COMPACT", "1") != "0" if setting is None else setting
 
 
-def compact(session, provider, model, instructions="", *, keep=None, cancelled=None):
+def compact(session, provider, model, instructions="", *, keep=None, cancelled=None, reason=None, emit=None, checkpoint=None):
     old_summary, entries = session.context()
     entries = [row for row in entries if row.role not in {"system", "compaction", "branch-summary"}]
     keep = context_limits()[1] if keep is None else keep
@@ -35,19 +37,53 @@ def compact(session, provider, model, instructions="", *, keep=None, cancelled=N
             cut = index
             if retain >= keep:
                 break
-    if cut is None:
+    if cut is None and reason != "manual":
         return None
 
+    already_compacted = old_summary is not None and old_summary.id == session.head
     previous = old_summary.content if old_summary else None
+    before = estimated_tokens(([old_summary] if old_summary else []) + entries)
+    end = {"type": "compaction_end", "reason": reason, "aborted": False, "willRetry": False}
     session.compacting = True
     try:
-        summary = summarize(entries[:cut], provider, model, instructions, previous=previous, cancelled=cancelled)
-        return session.add_message("compaction", summary, first_kept=entries[cut].id)
+        if emit:
+            emit({"type": "compaction_start", "reason": reason})
+        if reason == "manual" and already_compacted:
+            raise ValueError("Already compacted")
+        if cut is None:
+            raise ValueError("Nothing to compact (session too small)")
+        usage = {}
+        summary = summarize(entries[:cut], provider, model, instructions, previous=previous, cancelled=cancelled, usage=usage)
+        check_cancelled(cancelled)
+        result = {"summary": summary, "firstKeptEntryId": entries[cut].id, "tokensBefore": before}
+        if usage:
+            result["usage"] = event_usage(usage, rpc_model(provider, model).get("cost"))
+        row = session.add_message("compaction", summary, first_kept=entries[cut].id)
+        row.pi_fields["tokensBefore"] = before
+        try:
+            result["estimatedTokensAfter"] = estimated_tokens([row, *entries[cut:]])
+            if checkpoint:
+                checkpoint()
+        except Exception:
+            session.head = row.parent
+            del session.entries[row.id]
+            raise
+        end["result"] = result
+        end["willRetry"] = reason == "overflow"
+        return row
+    except Exception as error:
+        end["aborted"] = bool(cancelled and cancelled()) or isinstance(error, LlmInvocationError) and error.kind == LlmErrorKind.CANCELLED
+        if not end["aborted"]:
+            prefix = {"manual": "Compaction failed", "overflow": "Context overflow recovery failed"}.get(reason, "Auto-compaction failed")
+            end["errorMessage"] = f"{prefix}: {error.kind.value if isinstance(error, LlmInvocationError) else error}"
+        raise
     finally:
         session.compacting = False
+        if emit:
+            emit(end)
 
 
-def summarize(entries, provider, model, instructions="", *, previous=None, cancelled=None):
+def summarize(entries, provider, model, instructions="", *, previous=None, cancelled=None, usage=None):
     source = "\n\n".join(f"{row.role}: {row.context_text()}" for row in entries if row.role != "system" and not row.excluded)
     if previous:
         source = "Previous summary:\n" + previous + "\n\n" + source
@@ -62,4 +98,6 @@ def summarize(entries, provider, model, instructions="", *, previous=None, cance
     result = invoke_llm(request, cancelled=cancelled) if cancelled is not None else invoke_llm(request)
     if result.finish_reason != "stop" or result.tool_calls or not result.text.strip():
         raise RuntimeError("Could not produce a complete context summary")
+    if usage is not None:
+        usage.update(result.usage)
     return result.text.strip()

@@ -6,7 +6,7 @@ from copy import deepcopy
 from threading import Lock
 from uuid import uuid4
 
-from _runtime.context import compact
+from _runtime.context import auto_compaction_enabled, compact, context_limits
 from _runtime.assistant_events import AssistantEvents
 from _runtime.llm_runtime import LlmInvocationError
 from _runtime.model_catalog import effective_thinking, thinking_efforts
@@ -102,9 +102,10 @@ class Agent:
             self.emit({"type": "message_end", "message": receipt})
         self.emit({"type": "turn_end", "message": assistant, "toolResults": self._receipts})
 
-    def on_continuation(self, steering):
+    def on_continuation(self, steering, input_texts=None):
         self.emit({"type": "turn_start"})
-        for row in steering:
+        for i, row in enumerate(steering):
+            self.control.input_started(input_texts[i] if input_texts is not None else row.content)
             message = pi_entry(row)["message"]
             self._messages.append(message)
             self.emit({"type": "message_start", "message": message})
@@ -116,13 +117,21 @@ class Agent:
             message = self._finish_assistant("error", error=reason)
             self.emit({"type": "turn_end", "message": message, "toolResults": []})
 
-    def on_context_retry(self, overflow):
-        if overflow:
-            self._end_failed_response("context_overflow")
-        else:
-            message = self._finish_assistant("length")
-            self.emit({"type": "turn_end", "message": message, "toolResults": []})
-        self.on_continuation([])
+    def on_context_compaction(self, event, *, overflow_error):
+        if event["type"] == "compaction_start":
+            if overflow_error:
+                self._end_failed_response("context_overflow")
+            else:
+                message = self._finish_assistant("length")
+                self.emit({"type": "turn_end", "message": message, "toolResults": []})
+            self.emit({"type": "agent_end", "messages": self._messages, "willRetry": False})
+            self._run_ended = True
+        self.emit(event)
+        if event.get("willRetry") and not self.control.stop.is_set():
+            self._messages = []
+            self._run_ended = False
+            self.emit({"type": "agent_start"})
+            self.on_continuation([])
 
     def _finish_assistant(self, reason, *, save_usage=None, **fields):
         message = self._assistant.finish(reason, **fields)
@@ -174,11 +183,14 @@ class Agent:
                 self._run_ended = False
                 resources = self.orchestrator.resources
                 rows = []
+                input_texts = []
                 for text, attachments in inputs:
+                    original = text
                     if resources is not None and text.startswith("/") and text[1:].strip():
                         name, *rest = text[1:].split(None, 1)
                         args = rest[0] if rest else ""
                         if name in resources.commands:
+                            self.control.input_started(original)
                             if attachments:
                                 raise ValueError("Extension commands accept text only")
                             value = resources.commands[name][1](args)
@@ -188,14 +200,16 @@ class Agent:
                         if expanded is not None:
                             text = expanded
                     rows.append(self.session.add_message("user", text, images=list(attachments)))
+                    input_texts.append(original)
                 if not rows:
                     inputs = self.control.next_inputs(close_empty=True)
                     continue
                 self.emit({"type": "agent_start"})
                 self.save()
                 self._messages = []
-                self.on_continuation(rows)
+                self.on_continuation(rows, input_texts)
                 usage = {}
+                previous_summary = self.session.context()[0]
                 answer = self.orchestrator.run_task(self.session, self.provider, self.model,
                     observer=self, confirm_func=self.confirm, checkpoint=self.save, control=self.control,
                     on_delta=self._on_delta, final_usage=usage)
@@ -212,6 +226,15 @@ class Agent:
                     self.emit({"type": "turn_end", "message": message, "toolResults": []})
                 if not self._run_ended:
                     self.emit({"type": "agent_end", "messages": self._messages, "willRetry": False})
+                    self._run_ended = True
+                if (usage.get("totalTokens") and auto_compaction_enabled(self.control.auto_compact)
+                        and not self.control.stop.is_set() and usage["totalTokens"] > context_limits()[0]
+                        and previous_summary is self.session.context()[0]):
+                    try:
+                        compact(self.session, self.provider, self.model, reason="threshold", emit=self.emit,
+                                cancelled=self.control.stop.is_set, checkpoint=self.save)
+                    except (OSError, RuntimeError):
+                        pass  # The completed answer is saved and compaction_end contains the failure.
                 self._emit_retry_end()
                 inputs = self.control.next_inputs(close_empty=True)
             return answer
@@ -244,12 +267,11 @@ class Agent:
                            auto_compact=self.auto_compact, reasoning=self.reasoning, auto_retry=self.auto_retry,
                            max_retries=self.max_retries, retry_delay_ms=self.retry_delay_ms)
 
-    def compact(self, instructions=""):
+    def compact(self, instructions="", *, cancelled=None, report=None):
         if not self._turn_lock.acquire(blocking=False):
             raise RuntimeError("A session turn is already active")
         try:
-            summary = compact(self.session, self.provider, self.model, instructions)
-            self.save()
-            return summary
+            return compact(self.session, self.provider, self.model, instructions, cancelled=cancelled, checkpoint=self.save,
+                           reason="manual" if report else None, emit=report)
         finally:
             self._turn_lock.release()

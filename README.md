@@ -51,7 +51,11 @@ RPC 客户端可发送 `{"type":"bash","id":"check","command":"pwd"}`，命令�
 
 一个回复可包含多个工具调用。`toolcall_start` 提供调用 ID 和工具名称，`toolcall_end` 提供已解析的参数。corps 按顺序执行工具。整批处理完毕后，每个 `toolResult` 以原调用 ID 关联，按声明顺序发送。被取消或跳过的调用也会返回错误回执。
 
-`get_state` 在模型生成和压缩期间均可查询。`isStreaming` 和 `isCompacting` 分别反映当前回合和压缩操作。`pendingMessageCount` 是尚未取出的插话与后续消息总数，`messageCount` 对应当前分支压缩后 `get_messages` 可见的消息。返回值还包括两个队列的处理模式和自动压缩开关。会话设置了显示名称后，响应才包含 `sessionName`。
+`get_state` 在模型生成和压缩期间均可查询。`isStreaming` 和 `isCompacting` 分别反映当前回合和压缩操作。`pendingMessageCount` 是尚未开始处理的插话与后续消息总数，`messageCount` 对应当前分支压缩后 `get_messages` 可见的消息。返回值还包括两个队列的处理模式和自动压缩开关。会话设置了显示名称后，响应才包含 `sessionName`。
+
+客户端可以用 `queue_update` 的 `steering` 和 `followUp` 两个文字列表显示队列。加入或清空队列时先发通知，再确认命令。开始处理排队消息时，先更新队列，再发用户的 `message_start`。设置会话名称会发出 `session_info_changed`。实际推理级别改变时会发出 `thinking_level_changed`，切换模型也可能触发这项通知。
+
+`compaction_start` 和 `compaction_end` 的 `reason` 表明是手动压缩（`manual`）、达到阈值（`threshold`），还是上下文恢复（`overflow`）。成功时，`result` 给出摘要、第一条保留记录的 ID 和本地 token 估算。手动 `compact` 的响应还保留原有的 `data.compaction` 字段。取消时结束事件带有 `aborted: true`。失败时可从 `errorMessage` 读取原因。成功恢复后，`willRetry: true` 表示即将重新请求模型。
 
 `get_available_models` 根据本机供应商配置、API Key 或匹配的 OAuth 登录列出模型。内置目录随程序提供，包含 Pi 1.0.2 固定版本的 91 个聊天模型。查询会返回名称、输入类型、推理能力、上下文上限、最大输出量及目录费率。`api` 和 `baseUrl` 对应 corps 的连接方式，OpenAI 使用 Chat Completions，Google 在 corps 中的供应商名是 `gemini`。正在使用且缺乏目录资料的本地模型只返回已知字段。
 
