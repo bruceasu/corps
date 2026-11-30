@@ -1,0 +1,36 @@
+# FD-161: corps 补齐 pi 的 OAuth、包生态与协议兼容
+
+**Status:** In Progress
+**Revision:** 3
+**Priority:** Medium
+**Evidence policy:** Markdown
+**Review policy:** Independent
+
+## Problem
+
+FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程序接口。完整移植还包括语言生态互操作、供应商账号与部分终端能力。
+
+## Work items
+
+- [ ] 1.1 使用纯 Python 实现与 Pi 等效的扩展生命周期、扩展 UI、包清单、来源、安装/更新及项目授权。以 Python 扩展和实际行为验收。
+- [ ] 1.2 逐供应商校验 API Key、OAuth 登录、凭据安全持久化、刷新、订阅模型与高级功能。为每个已验证适配器保留协议和真实账户证据。
+- [ ] 1.3 把剩余 RPC 命令、完整事件次序、扩展 UI 与会话 JSONL 格式做成兼容测试。继续等价覆盖会话选择器、剪贴板图片、异步键位、外部编辑器、使用量与费用和分享入口。上传使用显式审核及授权。
+- [ ] 1.4 对工作区指令、资源层、模型和 MCP 配置、内置工具及 Windows/Linux/macOS 做上游行为对照。覆盖主路径和失败恢复。
+
+## Verification
+
+- 先使用本地合成流、隔离配置及本机进程。真实账户登录、下载包和发布使用单独授权。
+- 项目归属及语言已确认。后续设计、实现和验收在独立的 `corps` 仓库进行。现有 npm 扩展的二进制或源码兼容不属于本设计。
+- %% NEEDS_INPUT: 真实 OAuth 和模型协议验收依赖目标服务的测试账号和调用授权。先完成不依赖真实凭据的协议与本地实现。
+
+## 当前进度
+
+- 已实现用户自有公开 OAuth 客户端的通用授权码和 PKCE 核心，支持外部浏览器、本机回调和手工回填地址。令牌绑定注册配置；Windows 使用当前用户的 DPAPI，其他系统要求可用的系统密钥环。服务专有协议另行适配。 [RFC 8252](https://www.rfc-editor.org/rfc/rfc8252.html) · [RFC 7636](https://www.rfc-editor.org/rfc/rfc7636.html) · [Windows DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)
+- 常规 CLI 已接入 `auth login/status/logout`，模型运行时对已登记的 HTTPS 兼容端点使用与注册配置匹配的令牌。刷新与本机注销通过跨进程锁协调。
+- `import-pi` 已接入 CLI。导入 Pi v1–v3 文本、分支和可定位的压缩摘要，历史系统文本留在本地记录，图片原件留在来源会话。完整双向格式仍待逐项核对。
+- `.venv/Scripts/python.exe -B -m unittest test_oauth_cli` 五项通过，覆盖 PKCE 回调、合成令牌与端点绑定、Windows 临时凭据加密和 Pi 会话分支导入。内存编译七个后续文件通过，实际供应商登录未运行，本 FD 仍需独立复审。
+
+## Sources
+
+- [首批实现 FD-160](../archive/FD-160/FD-160_CORPS_PI.md)
+- 本地 pi 的 `docs/extensions.md`、`docs/packages.md`、`docs/providers.md`、`docs/session-format.md`、`docs/rpc-commands.md`、`docs/rpc-extension-ui.md` 和 `docs/themes.md`。
