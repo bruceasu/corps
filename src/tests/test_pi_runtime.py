@@ -26,6 +26,138 @@ from session import ChatSession, SessionManager
 
 
 class PiRuntimeTest(unittest.TestCase):
+    def test_cancel_during_tool_batch_records_skipped_call_without_running_it(self):
+        from agent import Agent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            events = []
+            agent = Agent("openai", "fixture", knowledge_dir=Path(tmp) / "knowledge",
+                          session_manager=SessionManager(Path(tmp) / "sessions"), emit=events.append)
+            control = agent.new_control()
+            calls = tuple(LlmToolCall(f"call_{index}", "dispatch_tool", json.dumps(
+                {"action": "tool", "name": "read-file", "args": {"path": str(index)}})) for index in range(2))
+            batch = LlmResult("", "openai", "fixture", 1, "tool_calls", tool_calls=calls)
+
+            def first(*_args):
+                control.stop.set()
+                return {"ok": True, "output": "completed"}
+
+            with patch("orchestrator.invoke_llm", return_value=batch) as invoke, patch.object(
+                    agent.orchestrator, "_execute_action", side_effect=first) as execute:
+                agent.prompt("read both", control=control)
+            execute.assert_called_once()
+            invoke.assert_called_once()
+            turns = [event for event in events if event["type"] == "turn_end"]
+            self.assertEqual(len(turns), 1)
+            self.assertEqual([(r["toolCallId"], r["isError"]) for r in turns[0]["toolResults"]],
+                             [("call_0", False), ("call_1", True)])
+            self.assertIn("skipped", turns[0]["toolResults"][1]["content"][0]["text"])
+            self.assertEqual([event["type"] for event in events[-3:]], ["turn_end", "agent_end", "agent_settled"])
+            restored = agent.session_manager.load_session(agent.session.name)
+            self.assertEqual([row.tool_call_id for row in restored.messages if row.role == "tool"], ["call_0", "call_1"])
+
+    def test_terminal_session_picker_opens_filtered_name_and_can_cancel(self):
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from session_picker import pick_from_names
+
+        for text, expected in (("old\r", "project-old"), ("zzz\x03", None), ("\x1b", None)):
+            with self.subTest(text=text), create_pipe_input() as pipe:
+                pipe.send_text(text)
+                self.assertEqual(pick_from_names(["latest", "project-old"],
+                                 PromptSession(input=pipe, output=DummyOutput())), expected)
+
+    def test_resume_without_a_tty_lists_sessions_and_exits_before_chat(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            sessions = SessionManager(root / "sessions")
+            sessions.save_session(ChatSession("previous"))
+            env = {**os.environ, "CORPS_CONFIG_DIR": str(root / "config"), "PYTHONIOENCODING": "utf-8"}
+            command = [sys.executable, "-B", str(Path(__file__).resolve().parents[1] / "main.py"),
+                       "--no-mcp", "--no-extensions", "--session-dir", str(sessions.session_dir), "--resume"]
+            listing = subprocess.run(command, input="", capture_output=True, text=True, cwd=root, env=env, timeout=10)
+            self.assertEqual(listing.returncode, 0, listing.stderr)
+            self.assertIn("previous", listing.stderr.splitlines())
+            self.assertEqual(listing.stdout, "")
+            self.assertEqual([p.stem for p in sessions.list_sessions()], ["previous"])
+
+    def test_terminal_resume_command_opens_selected_session_inside_running_loop(self):
+        import asyncio
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from chat import ChatCli
+        from terminal_agent import run_terminal
+        import session_picker
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            sessions = SessionManager(root / "sessions")
+            sessions.save_session(ChatSession("project-old"))
+            cli = ChatCli("openai", "fixture", root / "knowledge", session_manager=sessions)
+            cli.console = None
+            opened, selected = Event(), Event()
+            pick = session_picker.pick_from_names
+
+            def choose(names, prompt):
+                opened.set()
+                result = pick(names, prompt)
+                selected.set()
+                return result
+
+            async def scenario(pipe):
+                task = asyncio.create_task(run_terminal(cli))
+                try:
+                    pipe.send_text("/resume\r")
+                    self.assertTrue(await asyncio.to_thread(opened.wait, 3))
+                    pipe.send_text("old\r")
+                    self.assertTrue(await asyncio.to_thread(selected.wait, 3))
+                    pipe.send_text("/exit\r")
+                    await asyncio.wait_for(task, 3)
+                finally:
+                    pipe.send_text("\x03")
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+            class TerminalOutput(DummyOutput):
+                stdout = sys.stdout
+
+            with create_pipe_input() as pipe, create_app_session(input=pipe, output=TerminalOutput()), \
+                 patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stdout, "isatty", return_value=True), \
+                 patch("session_picker.pick_from_names", side_effect=choose):
+                asyncio.run(scenario(pipe))
+            self.assertEqual(cli.session.name, "project-old")
+
+    def test_clipboard_image_is_only_attached_when_its_draft_marker_is_submitted(self):
+        from chat import ChatCli
+        from prompt_toolkit.buffer import Buffer
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow is unavailable in this interpreter")
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cli = ChatCli("openai", "fixture", root / "knowledge", session_manager=SessionManager(root / "sessions"))
+            cli.console = None
+            cli.orchestrator.run_task = Mock(return_value="done")
+            draft = Buffer()
+            with patch("PIL.ImageGrab.grabclipboard", side_effect=lambda: Image.new("RGB", (1, 1))):
+                cli._paste_image(draft)
+                dropped = draft.text
+                draft.reset()
+                cli._paste_image(draft)
+            self.assertNotIn(dropped, cli._clipboard_images)
+            marker = draft.text
+            cli._complete_turn(f"describe {marker}")
+            restored = cli.session_manager.load_session(cli.session.name)
+            self.assertEqual(restored.messages[0].content, "describe [Image attachment: clipboard]")
+            self.assertEqual(restored.messages[0].images[0]["mime"], "image/png")
+            self.assertTrue(restored.messages[0].images[0]["data"].startswith("iVBOR"))
+            with self.assertRaisesRegex(ValueError, "again"):
+                cli._complete_turn(marker)
+
     def test_gemini_replays_opaque_tool_signature_and_matches_response(self):
         part = {"functionCall": {"name": "dispatch_tool", "args": {"name": "read"}, "id": "call"},
                 "thoughtSignature": "opaque-signature"}

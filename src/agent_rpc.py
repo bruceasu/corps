@@ -229,7 +229,7 @@ def _serve_commands(agent, source, send, dialogs, executor):
                 response["data"] = {"text": next((row.content for row in reversed(agent.session.messages)
                                                 if row.role == "assistant" and not row.tool_calls), None)}
             elif command == "get_session_stats":
-                response["data"] = {**state(), "messageCount": len(agent.session.messages)}
+                response["data"] = {**state(), "messageCount": len(agent.session.messages), **agent.session.usage_stats()}
             elif command == "new_session":
                 agent.session = ChatSession("session-" + uuid4().hex[:12])
                 agent.save()

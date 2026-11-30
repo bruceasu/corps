@@ -1,5 +1,6 @@
 """Python entry point for a local Corps session and its events."""
 
+import json
 from pathlib import Path
 from contextlib import nullcontext
 from copy import deepcopy
@@ -9,7 +10,7 @@ from uuid import uuid4
 
 from _runtime.context import compact
 from _runtime.turn_control import TurnControl
-from _runtime.pi_session import pi_entry
+from _runtime.pi_session import message_timestamp, pi_entry
 from extension_ui import use_extension_ui
 from knowledge import ProblemKnowledgeStore
 from orchestrator import DPEFOrchestrator
@@ -55,6 +56,54 @@ class Agent:
         self.emit({"type": "tool_execution_end", "toolName": action["name"], "toolCallId": action["toolCallId"],
                    "result": {"content": [{"type": "text", "text": str(value)}]}, "isError": not result["ok"]})
 
+    def _start_assistant(self):
+        self._assistant = {"role": "assistant", "content": [], "provider": self.provider, "model": self.model,
+                           "timestamp": time_ns() // 1_000_000, "stopReason": "pending"}
+        self.emit({"type": "message_start", "message": self._assistant.copy()})
+
+    def on_tool_batch(self, row, batch):
+        content = [{"type": "text", "text": row.content}] if row.content else []
+        for call, action, _ in batch:
+            block = {"type": "toolCall", "id": call.id, "name": action["name"] if action else call.name,
+                     "arguments": deepcopy(action["args"]) if action else {}}
+            # The provider streams dispatch_tool. Its public tool name becomes known after validation.
+            for phase, part in (("start", {**block, "arguments": {}}), ("delta", block), ("end", block)):
+                partial = {**self._assistant, "content": [*content, part]}
+                update = {"type": "toolcall_" + phase, "contentIndex": len(content), "partial": partial}
+                if phase == "delta":
+                    update["delta"] = json.dumps(block["arguments"], ensure_ascii=False, allow_nan=False)
+                elif phase == "end":
+                    update["toolCall"] = block
+                self.emit({"type": "message_update", "message": partial, "assistantMessageEvent": update})
+            content.append(block)
+        self._assistant = {**self._assistant, "content": content, "stopReason": "toolUse"}
+        self._messages.append(self._assistant)
+        self.emit({"type": "message_end", "message": self._assistant})
+        self._receipts = []
+
+    def on_tool_receipt(self, row, name, result):
+        value = result.get("output" if result["ok"] else "error", "")
+        receipt = {"role": "toolResult", "toolCallId": row.tool_call_id, "toolName": name,
+                   "content": [{"type": "text", "text": str(value)}], "isError": not result["ok"],
+                   "timestamp": message_timestamp(row)}
+        self._receipts.append(receipt)
+        self._messages.append(receipt)
+        self.emit({"type": "message_start", "message": receipt})
+        self.emit({"type": "message_end", "message": receipt})
+
+    def on_tool_turn_end(self):
+        self.emit({"type": "turn_end", "message": self._assistant, "toolResults": self._receipts})
+        self._assistant = None
+
+    def on_continuation(self, steering):
+        self.emit({"type": "turn_start"})
+        for row in steering:
+            message = pi_entry(row)["message"]
+            self._messages.append(message)
+            self.emit({"type": "message_start", "message": message})
+            self.emit({"type": "message_end", "message": message})
+        self._start_assistant()
+
     def prompt(self, text, *, control=None):
         with use_extension_ui(self.ui) if self.ui is not None else nullcontext():
             return self._prompt(text, control)
@@ -85,22 +134,23 @@ class Agent:
                 self.save()
                 self.emit({"type": "turn_start"})
                 user_message = pi_entry(row)["message"]
+                self._messages = [user_message]
                 self.emit({"type": "message_start", "message": user_message})
                 self.emit({"type": "message_end", "message": user_message})
-                self.emit({"type": "message_start", "message": {"role": "assistant", "content": [],
-                           "provider": self.provider, "model": self.model, "stopReason": "pending",
-                           "timestamp": time_ns() // 1_000_000}})
+                self._start_assistant()
+                usage = {}
                 answer = self.orchestrator.run_task(self.session, self.provider, self.model,
                     observer=self, confirm_func=self.confirm, checkpoint=self.save, control=self.control,
-                    on_delta=self._on_delta)
-                row = self.session.add_message("assistant", answer)
-                self.save()
-                message = row.to_dict()
-                if self.control.stop.is_set():
-                    message["stopReason"] = "aborted"
-                self.emit({"type": "message_end", "message": message})
-                self.emit({"type": "turn_end", "message": message})
-                self.emit({"type": "agent_end", "messages": [user_message, message], "willRetry": False})
+                    on_delta=self._on_delta, final_usage=usage)
+                if self._assistant is not None:
+                    self.session.add_message("assistant", answer, usage=usage)
+                    self.save()
+                    message = {**self._assistant, "content": [{"type": "text", "text": answer}] if answer else [],
+                               "stopReason": "aborted" if self.control.stop.is_set() else "stop"}
+                    self._messages.append(message)
+                    self.emit({"type": "message_end", "message": message})
+                    self.emit({"type": "turn_end", "message": message, "toolResults": []})
+                self.emit({"type": "agent_end", "messages": self._messages, "willRetry": False})
                 text = self.control.take_next()
             return answer
         except Exception:
@@ -109,6 +159,7 @@ class Agent:
         finally:
             current = self.control
             self.control = None
+            self._messages = self._receipts = self._assistant = None
             self._turn_lock.release()
             self.emit({"type": "agent_settled", "drafts": current.recover(close=True)})
 

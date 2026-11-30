@@ -22,6 +22,7 @@ class ChatMessage:
     first_kept: Optional[str] = None
     images: List[Dict[str, str]] = field(default_factory=list)
     pi_fields: Dict[str, Any] = field(default_factory=dict)
+    usage: Dict[str, int] = field(default_factory=dict)
 
     def to_dict(self):
         data = {
@@ -41,6 +42,8 @@ class ChatMessage:
             data["images"] = self.images
         if self.pi_fields:
             data["pi_fields"] = self.pi_fields
+        if self.usage:
+            data["usage"] = self.usage
         return data
 
     @classmethod
@@ -56,6 +59,7 @@ class ChatMessage:
             first_kept=data.get("first_kept"),
             images=data.get("images", []),
             pi_fields=data.get("pi_fields", {}),
+            usage=data.get("usage", {}),
         )
 
 class ChatSession:
@@ -78,12 +82,36 @@ class ChatSession:
             cursor = row.parent
         return branch[::-1]
 
-    def add_message(self, role: str, content: str, *, tool_calls=None, tool_call_id=None, first_kept=None, images=None):
+    def add_message(self, role: str, content: str, *, tool_calls=None, tool_call_id=None, first_kept=None, images=None, usage=None):
         message = ChatMessage(role, content, tool_calls=tool_calls or [], tool_call_id=tool_call_id,
-                              parent=self.head, first_kept=first_kept, images=images or [])
+                              parent=self.head, first_kept=first_kept, images=images or [], usage=usage or {})
         self.entries[message.id] = message
         self.head = message.id
         return message
+
+    def usage_stats(self):
+        rows = self.entries.values()
+        replies = [row for row in rows if row.role == "assistant"]
+        totals, counts = {}, {}
+        for row in replies:
+            usage = row.usage or row.pi_fields.get("assistant", {}).get("usage", {})
+            for key in ("input", "output", "cacheRead", "cacheWrite", "total", "cost"):
+                value = usage.get("totalTokens" if key == "total" else key)
+                if key == "cost" and isinstance(value, dict):
+                    value = value.get("total")
+                if type(value) not in (int, float) or value < 0:
+                    continue
+                totals[key] = totals.get(key, 0) + value
+                counts[key] = counts.get(key, 0) + 1
+        users = sum(row.role == "user" for row in rows)
+        receipts = sum(row.role == "tool" for row in rows)
+        return {
+            "userMessages": users, "assistantMessages": len(replies),
+            "toolCalls": sum(len(row.tool_calls) for row in replies), "toolResults": receipts,
+            "totalMessages": users + len(replies) + receipts,
+            "tokens": {key: totals.get(key) for key in ("input", "output", "cacheRead", "cacheWrite", "total")},
+            "cost": totals.get("cost"), "usageReports": counts,
+        }
 
     def switch(self, entry_id):
         if entry_id is not None and entry_id not in self.entries:

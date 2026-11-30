@@ -555,6 +555,8 @@ def _generate_single_response(
             },
         }
     if on_delta is not None or cancelled is not None:
+        if provider_name == "openai" and base_url.rstrip("/") == "https://api.openai.com/v1":
+            create_args["stream_options"] = {"include_usage": True}
         stream = client.chat.completions.create(**create_args, stream=True)
         return _read_native_stream(stream, provider_name, selected_model, on_delta, cancelled)
     response = client.chat.completions.create(**create_args)

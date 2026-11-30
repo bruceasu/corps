@@ -168,6 +168,7 @@ class ChatCli(ChatCliCommandsMixin):
         self.last_target_lang = None # For /translate memory
         self._turn_control = None
         self._next_draft = ""
+        self._clipboard_images = {}
         self._stream_text = ""
         self.show_thinking = False
         self.system = system
@@ -221,6 +222,7 @@ class ChatCli(ChatCliCommandsMixin):
             "steer": "Guide the next model response", "thinking": "Set thinking visibility: /thinking [on|off]",
             "reload": "Reload local prompts, skills and trusted extensions", "settings": "Show active settings",
             "theme": "Select a local theme: /theme <name>", "copy": "Copy the last answer to your clipboard",
+            "usage": "Show reported session token usage and cost",
             "tools": "Expand or collapse tool output", "models": "List configured model IDs",
             "login": "Enter an API key for this process", "logout": "Remove a provider's API key from this process",
         })
@@ -296,15 +298,27 @@ class ChatCli(ChatCliCommandsMixin):
             self.resources.notify("agent_start", cwd=str(Path.cwd()))
         native = supports_native_tools(self.provider, self.model)
         images = [] if native else None
+        if "[clipboard-image-" in text:
+            def attach(match):
+                item = self._clipboard_images.get(match.group())
+                if item is None or item[0] is not self.session:
+                    raise ValueError("Paste the clipboard image again for this session")
+                if images is None or len(images) >= 4:
+                    raise ValueError("Choose an image-capable session and attach up to four images")
+                images.append(item[1])
+                return "[Image attachment: clipboard]"
+            text = re.sub(r"\[clipboard-image-[0-9a-f]{12}\]", attach, text)
         processed = self._process_file_references(text, images=images)
         self.session.add_message("user", processed, images=images)
+        self._clipboard_images = {}
         self._checkpoint()
+        usage = {}
         answer = self.orchestrator.run_task(
             self.session, self.provider, self.model, observer=self, confirm_func=confirm or self.confirm_action,
             checkpoint=self._checkpoint, control=control,
-            on_delta=self.on_delta if native else None,
+            on_delta=self.on_delta if native else None, final_usage=usage,
         )
-        self.session.add_message("assistant", answer)
+        self.session.add_message("assistant", answer, usage=usage)
         self._checkpoint()
         if self.resources is not None:
             self.resources.notify("agent_end", answer=answer)
@@ -367,7 +381,8 @@ class ChatCli(ChatCliCommandsMixin):
     def _build_prompt_hint(self) -> str:
         if getattr(self, "_turn_control", None) is not None:
             return "Enter 插话 · Alt+Enter 排队 · Alt+↑ 取回 · Esc 停止"
-        return "Enter 发送 · Alt+J 换行 · Alt+Q 退出"
+        paste = "Alt+V" if os.name == "nt" else "Ctrl+V"
+        return f"Enter 发送 · Alt+J 换行 · {paste} 粘贴图片 · Alt+Q 退出"
 
     def _build_prompt_key_bindings(self):
         key_bindings = KeyBindings()
@@ -412,6 +427,15 @@ class ChatCli(ChatCliCommandsMixin):
         def _(event):
             """Double Esc clears the buffer."""
             event.app.current_buffer.reset()
+
+        paste_keys = ("escape", "v") if os.name == "nt" else ("c-v",)
+        @key_bindings.add(*keys("app.clipboard.pasteImage", *paste_keys))
+        def _(event):
+            if self._turn_control is None:
+                try:
+                    self._paste_image(event.current_buffer)
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                    print(f"Clipboard: {error}")
 
         @key_bindings.add("c-g")
         def _(event):
@@ -462,6 +486,18 @@ class ChatCli(ChatCliCommandsMixin):
             event.current_buffer.complete_next()
 
         return key_bindings
+
+    def _paste_image(self, buffer):
+        if not supports_native_tools(self.provider, self.model):
+            raise ValueError("The selected model adapter cannot send images")
+        pending = {key: value for key, value in self._clipboard_images.items()
+                   if key in buffer.text and value[0] is self.session}
+        if len(pending) >= 4:
+            raise ValueError("A prompt can include up to four images")
+        marker = "[clipboard-image-" + uuid4().hex[:12] + "]"
+        pending[marker] = (self.session, chat_helper_lib.clipboard_image())
+        self._clipboard_images = pending
+        buffer.insert_text(marker)
 
     def _read_multiline_prompt(self, read_line, prompt: str) -> str:
         lines: List[str] = []

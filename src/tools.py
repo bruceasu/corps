@@ -469,7 +469,8 @@ def dispatch_capability(user_instruction: str, tools_dir: Path, provider: str, m
     return execute_tool_dispatch(name, args, confirm, provider, model, tools_dir)
 
 
-def execute_external(tool_name: str, tool_home: Path, definition: dict[str, object], args_json: str, confirmed: bool, provider: str, model: str) -> dict[str, object]:
+def execute_external(tool_name: str, tool_home: Path, definition: dict[str, object], args_json: str, confirmed: bool,
+                     provider: str, model: str, origin: str = "direct") -> dict[str, object]:
     tool_spec = definition.get("tool")
     if not isinstance(tool_spec, dict):
         raise ValueError("tool definition is missing tool spec")
@@ -533,9 +534,20 @@ def execute_external(tool_name: str, tool_home: Path, definition: dict[str, obje
     else:
         env["PYTHONPATH"] = new_pythonpath
 
-    completed = subprocess.run(command, cwd=str(tool_home), capture_output=True, text=True, env=env)
+    completed = subprocess.run(command, cwd=str(tool_home), stdin=subprocess.DEVNULL if origin == "orchestrator" else None,
+                               capture_output=True, text=True, env=env)
     stdout = (completed.stdout or "").strip()
     stderr = (completed.stderr or "").strip()
+    if stdout.startswith("{") and stdout.endswith("}"):
+        try:
+            envelope = load_json(stdout)
+        except ValueError:
+            envelope = None
+        if isinstance(envelope, dict) and "ok" in envelope and "toolName" in envelope:
+            if completed.returncode == 0:
+                return envelope
+            if envelope["ok"] is False and envelope.get("error"):
+                stderr = str(envelope["error"])
     if completed.returncode != 0:
         return {
             "ok": False,
@@ -544,14 +556,6 @@ def execute_external(tool_name: str, tool_home: Path, definition: dict[str, obje
             "data": {"command": command, "exitCode": completed.returncode},
             "error": stderr or f"tool failed with exit code {completed.returncode}",
         }
-
-    if stdout.startswith("{") and stdout.endswith("}"):
-        try:
-            envelope = load_json(stdout)
-            if isinstance(envelope, dict) and "ok" in envelope and "toolName" in envelope:
-                return envelope
-        except Exception:
-            pass
 
     return {
         "ok": True,
@@ -629,7 +633,8 @@ def execute_tool_dispatch(
                 envelope = attach_policy(failure(tool_name, f"Missing required arguments: {', '.join(missing)}"), request, decision)
                 return _record_tool_outcome(tool_name, envelope, provider, model, knowledge_store)
 
-        envelope = execute_external(tool_name, tool_home, tool_def, json.dumps(args_with_defaults, ensure_ascii=False), confirmed, provider, model)
+        envelope = execute_external(tool_name, tool_home, tool_def, json.dumps(args_with_defaults, ensure_ascii=False),
+                                    confirmed, provider, model, origin)
         return _record_tool_outcome(tool_name, attach_policy(envelope, request, decision), provider, model, knowledge_store)
     except Exception as exc:
         envelope = failure(tool_name, str(exc))

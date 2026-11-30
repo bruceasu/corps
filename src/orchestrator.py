@@ -64,6 +64,7 @@ class DPEFOrchestrator:
         checkpoint: Optional[Callable[[], None]] = None,
         control=None,
         on_delta=None,
+        final_usage=None,
     ) -> str:
         if control is not None:
             original_confirm = confirm_func
@@ -77,7 +78,7 @@ class DPEFOrchestrator:
                 return decision
 
         if supports_native_tools(provider, model):
-            return self._run_native_task(session, provider, model, observer, confirm_func, checkpoint, control, on_delta)
+            return self._run_native_task(session, provider, model, observer, confirm_func, checkpoint, control, on_delta, final_usage)
         state = State.PLANNING
         latest_feedback = ""
         self.checklist = []
@@ -212,7 +213,7 @@ class DPEFOrchestrator:
                 history.append(LlmMessage("assistant", self._bounded_context(row.content, 8000)))
         return history
 
-    def _run_native_task(self, session, provider, model, observer, confirm_func, checkpoint, control, on_delta):
+    def _run_native_task(self, session, provider, model, observer, confirm_func, checkpoint, control, on_delta, final_usage=None):
         candidates = self._build_capability_index()["candidates"]
         indexed = {(item["kind"], item["name"]) for item in candidates}
         declaration = {"type": "function", "function": {"name": "dispatch_tool",
@@ -252,14 +253,17 @@ class DPEFOrchestrator:
         last_compaction_probe = None
         recovered_overflow = False
         for step in range(self.max_steps + 1):
+            steering = []
             if control is not None:
                 if control.stop.is_set():
                     return CANCELLED
                 for text in control.steering():
-                    session.add_message("user", text)
+                    steering.append(session.add_message("user", text))
                     messages.append(LlmMessage("user", text))
                     if checkpoint:
                         checkpoint()
+            if step and hasattr(observer, "on_continuation"):
+                observer.on_continuation(steering)
             available = (declaration,) if step < self.max_steps else ()
             if session.head != last_compaction_probe and auto_compact and estimated_tokens(messages) > limit:
                 try:
@@ -298,6 +302,12 @@ class DPEFOrchestrator:
                     raise
             if control is not None and control.stop.is_set():
                 return CANCELLED
+            usage = {key: result.usage[source] for source, key in (
+                ("input_tokens", "input"), ("output_tokens", "output"), ("total_tokens", "totalTokens"),
+                ("cache_read_input_tokens", "cacheRead"), ("cache_creation_input_tokens", "cacheWrite"))
+                if type(result.usage.get(source)) is int and result.usage[source] >= 0}
+            if final_usage is not None:
+                final_usage.update(usage)
             if not result.tool_calls:
                 if result.finish_reason != "stop" or not result.text.strip():
                     return "Model response was incomplete. Review the tool results before continuing."
@@ -309,41 +319,48 @@ class DPEFOrchestrator:
                 return "Tool execution stopped. The response did not contain a new bounded set of tool call IDs."
             seen.update(ids)
             messages.append(LlmMessage("assistant", result.text, result.tool_calls, reasoning=result.reasoning))
-            session.add_message("assistant", result.text, tool_calls=[
+            row = session.add_message("assistant", result.text, usage=usage, tool_calls=[
                 {"id": call.id, "name": call.name, "arguments": "{}"} for call in result.tool_calls])
+            if final_usage is not None:
+                final_usage.clear()
             if checkpoint:
                 checkpoint()
-            for call in result.tool_calls:
+            batch = [(call, *self._native_action(call, indexed)) for call in result.tool_calls]
+            if hasattr(observer, "on_tool_batch"):
+                observer.on_tool_batch(row, batch)
+            for call, action, error in batch:
                 if control is not None and control.stop.is_set():
-                    feedback = "Tool was skipped after cancellation."
+                    outcome = {"ok": False, "error": "Tool was skipped after cancellation."}
+                elif error:
+                    outcome = {"ok": False, "error": error}
                 else:
-                    try:
-                        feedback = self._run_native_call(call, indexed, dispatched, provider, model, observer, confirm_func, control)
-                    except LlmInvocationError as error:
-                        if error.kind != LlmErrorKind.CANCELLED:
-                            raise
-                        feedback = "Tool was skipped after cancellation."
+                    outcome = self._perform_action(call.id, action, dispatched, provider, model, observer, confirm_func, control)
+                feedback = str(outcome.get("output", "")) if outcome["ok"] else "Error: " + str(outcome["error"])
                 observation = self._untrusted_feedback(feedback)
                 messages.append(LlmMessage("tool", observation, tool_call_id=call.id))
                 recorded = self.knowledge_store._bounded_redacted_text(observation, 4200)
-                session.add_message("tool", recorded, tool_call_id=call.id)
+                receipt = session.add_message("tool", recorded, tool_call_id=call.id)
                 if checkpoint:
                     checkpoint()
+                if hasattr(observer, "on_tool_receipt"):
+                    observer.on_tool_receipt(receipt, action["name"] if action else call.name, outcome)
+            if hasattr(observer, "on_tool_turn_end"):
+                observer.on_tool_turn_end()
         raise RuntimeError("Agent tool loop did not terminate")
 
-    def _run_native_call(self, call, indexed, dispatched, provider, model, observer, confirm_func, control):
+    def _native_action(self, call, indexed):
         if call.name != "dispatch_tool" or len(call.arguments)>32768:
-            return "Error: invalid tool request"
+            return None, "invalid tool request"
         try:
             action = json.loads(call.arguments)
             if (not isinstance(action, dict) or set(action)!={"action", "name", "args"}
                     or not isinstance(action["action"], str) or not isinstance(action["name"], str)
                     or not isinstance(action["args"], dict) or (action["action"], action["name"]) not in indexed):
-                return "Error: choose an available tool or skill and supply its arguments"
+                return None, "choose an available tool or skill and supply its arguments"
+            json.dumps(action["args"], allow_nan=False)
         except (ValueError, TypeError, RecursionError):
-            return "Error: invalid tool arguments"
-        result = self._perform_action(call.id, action, dispatched, provider, model, observer, confirm_func, control)
-        return str(result.get("output", "")) if result["ok"] else "Error: " + str(result.get("error", "tool failed"))
+            return None, "invalid tool arguments"
+        return action, None
 
     def _perform_action(self, call_id, action, attempted, provider, model, observer, confirm_func, control):
         repeated = "This exact action was already attempted for the current request. Use its earlier result."

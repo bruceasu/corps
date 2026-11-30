@@ -1,6 +1,7 @@
 import os
 import re
 import base64
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Tuple, Callable
 
@@ -15,6 +16,23 @@ def _invoke_text(provider: str, model: str, content: str, system_prompt: str = "
         system_prompt=system_prompt,
         profile=GenerationProfile(name=profile, temperature=0.7 if profile == "creative" else 0.0),
     )).text
+
+def clipboard_image():
+    try:
+        from PIL import Image, ImageGrab
+    except ImportError as error:
+        raise ValueError("Pillow is required to paste clipboard images") from error
+    image = ImageGrab.grabclipboard()
+    if not isinstance(image, Image.Image):
+        raise ValueError("The clipboard has no image")
+    with image, BytesIO() as buffer:
+        if image.width * image.height > 16_000_000:
+            raise ValueError("Clipboard image exceeds 16 megapixels")
+        image.save(buffer, format="PNG")
+        if buffer.tell() > 2 * 1024 * 1024:
+            raise ValueError("Image attachment exceeds 2 MiB")
+        return {"mime": "image/png", "data": base64.b64encode(buffer.getvalue()).decode("ascii")}
+
 
 def resolve_file_references(text: str, log_fn: Callable[[str, str], None] = None, *, images=None) -> str:
     """

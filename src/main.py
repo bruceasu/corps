@@ -58,12 +58,16 @@ def start_agent(args, parser):
         session = manager.load_session(Path(args.session).stem if args.session.endswith(".json") else args.session)
         loaded = True
     elif args.resume is not None:
-        if args.resume:
-            session = manager.load_session(args.resume)
-            loaded = True
-        else:
-            for path in manager.list_sessions():
-                print(path.stem, file=sys.stderr)
+        name = args.resume
+        if not name:
+            if args.output_mode or args.print_mode:
+                parser.error("Supply a saved session name with --resume in non-interactive modes")
+            from session_picker import choose_session
+            name = choose_session(manager.list_sessions())
+            if name is None:
+                return
+        session = manager.load_session(name)
+        loaded = True
     elif args.continue_session:
         matches = manager.list_sessions(Path.cwd())
         if not matches:
@@ -168,7 +172,7 @@ def main():
     # Parse args
     args, unknown = parser.parse_known_args()
 
-    if not args.mode and not args.output_mode and not args.print_mode:
+    if not args.mode and not args.output_mode and not args.print_mode and args.resume is None:
         parser.print_help()
         return
 

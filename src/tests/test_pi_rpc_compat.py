@@ -89,7 +89,7 @@ class RpcClient:
 
 
 @contextmanager
-def fixture_endpoint():
+def fixture_endpoint(read_paths=()):
     # Both clients receive static SSE bytes from loopback; no provider SDK contacts a vendor.
     awaiting_abort = threading.Event()
     release = threading.Event()
@@ -115,11 +115,30 @@ def fixture_endpoint():
                 self.wfile.write(("data: " + json.dumps(msg) + "\n\n").encode())
                 self.wfile.flush()
             try:
-                chunk({"role": "assistant", "content": "hello"})
-                if paused:
-                    awaiting_abort.set()
-                    release.wait(timeout=8)
-                chunk({}, "stop")
+                if read_paths and body["messages"][-1]["role"] != "tool":
+                    tools = {item["function"]["name"] for item in body.get("tools", [])}
+                    dispatch = "dispatch_tool" in tools
+                    for index, path in enumerate(read_paths):
+                        args = {"path": str(path)}
+                        if dispatch:
+                            args = {"action": "tool", "name": "read-file", "args": args}
+                        chunk({"role": "assistant", "tool_calls": [{"index": index, "id": f"read_{index}",
+                               "type": "function", "function": {"name": "dispatch_tool" if dispatch else "read",
+                                                               "arguments": json.dumps(args)}}]})
+                    chunk({}, "tool_calls")
+                else:
+                    results = [m for m in body["messages"] if m["role"] == "tool"]
+                    text = "hello"
+                    if read_paths and ([m.get("tool_call_id") for m in results] != ["read_0", "read_1"] or
+                                       "offline read succeeded" not in str(results[0].get("content"))):
+                        text = "Missing tool results"
+                    chunk({"role": "assistant", "content": text})
+                    if paused:
+                        awaiting_abort.set()
+                        release.wait(timeout=8)
+                    chunk({}, "stop")
+                self.wfile.write(b'data: {"id":"offline","object":"chat.completion.chunk","created":1,"model":"fixture",'
+                                 b'"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}\n\n')
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -178,7 +197,7 @@ class PiExchangeTest(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv("CORPS_PI_CHECKOUT"), "set CORPS_PI_CHECKOUT to run against the upstream CLI")
 class LivePiRpcTest(unittest.TestCase):
-    def clients(self, stack, base_url=None):
+    def clients(self, stack, base_url=None, reads=False):
         root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         source = root / "source.jsonl"
         write_jsonl(source, branch_fixture(root))
@@ -206,7 +225,8 @@ class LivePiRpcTest(unittest.TestCase):
             arguments = ["--mode", "rpc", "--provider", provider, "--model", model]
             if kind == "pi":
                 cmd = [shutil.which("node"), "--import", (upstream / "src/experimental/source-resolver.ts").as_uri(),
-                       str(upstream / "src/cli.ts"), "--offline", "--no-extensions", "--no-tools", "--no-skills",
+                       str(upstream / "src/cli.ts"), "--offline", "--no-extensions",
+                       *(["--tools", "read"] if reads else ["--no-tools"]), "--no-skills",
                        "--no-prompt-templates", "--session", str(exported), "--session-dir", str(config), *arguments]
             else:
                 cmd = [sys.executable, "-B", str(SRC / "main.py"), "--no-mcp", "--no-extensions", "--session",
@@ -215,6 +235,55 @@ class LivePiRpcTest(unittest.TestCase):
             stack.callback(client.close)
             clients.append(client)
         return clients
+
+    def test_tool_batch_events_and_receipts_match_both_clients(self):
+        with ExitStack() as stack:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            paths = (root / "available.txt", root / "missing.txt")
+            paths[0].write_text("offline read succeeded", encoding="utf-8")
+            url, _, _ = stack.enter_context(fixture_endpoint(paths))
+            for kind, client in zip(("pi", "corps"), self.clients(stack, url, reads=True)):
+                client.send("prompt", message="Read the two fixture files.")
+                events = []
+                while not events or events[-1]["type"] != "agent_settled":
+                    try:
+                        events.append(client.next())
+                    except queue.Empty:
+                        self.fail(f"{kind} timed out after {[(e['type'], e.get('toolCallId')) for e in events]}")
+                turns = [e for e in events if e["type"] == "turn_end"]
+                self.assertEqual(len(turns), 2, events)
+                batch, final = turns
+                self.assertEqual(batch["message"]["stopReason"], "toolUse")
+                calls = [p for p in batch["message"]["content"] if p["type"] == "toolCall"]
+                self.assertEqual([c["id"] for c in calls], ["read_0", "read_1"])
+                updates = [e["assistantMessageEvent"] for e in events if e["type"] == "message_update"]
+                self.assertEqual([u["toolCall"] for u in updates if u["type"] == "toolcall_end"], calls)
+                self.assertEqual(final["message"]["stopReason"], "stop")
+                self.assertEqual(final["message"]["content"][0]["text"], "hello")
+                self.assertEqual(final["toolResults"], [])
+                self.assertEqual([r["isError"] for r in batch["toolResults"]], [False, True], batch)
+                self.assertIn("offline read succeeded", batch["toolResults"][0]["content"][0]["text"])
+                self.assertIn("missing.txt", batch["toolResults"][1]["content"][0]["text"])
+                # Pi can also announce its tool list when reopening the imported session.
+                messages = [e["message"] for e in events if e["type"] == "message_end" and e["message"]["role"] != "system"]
+                self.assertEqual([m["role"] for m in messages], ["user", "assistant", "toolResult", "toolResult", "assistant"])
+                self.assertEqual(batch["toolResults"], messages[2:4])
+                ended = next(e for e in events if e["type"] == "agent_end")["messages"]
+                self.assertEqual([m for m in ended if m["role"] != "system"], messages)
+                for call, receipt, path in zip(calls, batch["toolResults"], paths):
+                    call_id = call["id"]
+                    self.assertEqual(call["arguments"]["path"], str(path))
+                    self.assertEqual((receipt["toolCallId"], receipt["toolName"]), (call_id, call["name"]))
+                    order = [e["type"] for e in events if e.get("toolCallId") == call_id or
+                             e["type"] in ("message_start", "message_end") and e["message"].get("toolCallId") == call_id]
+                    self.assertEqual([k for k in order if k != "tool_execution_update"],
+                                     ["tool_execution_start", "tool_execution_end", "message_start", "message_end"])
+                if kind == "corps":
+                    stats = client.request("get_session_stats")["data"]
+                    # The imported assistant reported 3 tokens, and each fixture call reported 6.
+                    self.assertEqual(stats["tokens"]["total"], 15)
+                    self.assertEqual(stats["usageReports"]["total"], 3)
+                    self.assertEqual(stats["usageReports"]["cost"], 1)
 
     def test_same_client_can_read_exported_tree_and_fork_inactive_branch(self):
         with ExitStack() as stack:
@@ -228,6 +297,36 @@ class LivePiRpcTest(unittest.TestCase):
                     self.assertEqual(corps, pi)
             for client in clients:
                 self.assertFalse(client.request("get_entries", since="unknown-id")["success"])
+
+    def test_abort_after_both_tool_receipts_retains_completed_turn(self):
+        with ExitStack() as stack:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            present = root / "one.txt"
+            present.write_text("offline read succeeded", encoding="utf-8")
+            url, paused, release = stack.enter_context(fixture_endpoint([present, root / "missing.txt"]))
+            for client in self.clients(stack, url, reads=True):
+                paused.clear()
+                release.clear()
+                client.send("prompt", message="Read both, then pause fixture")
+                turns, starts = [], []
+                while True:
+                    event = client.next()
+                    if event["type"] == "tool_execution_start":
+                        starts.append(event["toolCallId"])
+                    elif event["type"] == "turn_end":
+                        turns.append(event)
+                    elif event["type"] == "message_update" and event["assistantMessageEvent"]["type"] == "text_delta":
+                        self.assertTrue(paused.wait(timeout=3))
+                        client.send("abort")
+                        client.send("get_state")
+                    elif event["type"] == "response" and event["command"] == "get_state":
+                        release.set()
+                    elif event["type"] == "agent_settled":
+                        break
+                self.assertEqual(starts, ["read_0", "read_1"])
+                self.assertEqual([e["message"]["stopReason"] for e in turns], ["toolUse", "aborted"])
+                self.assertEqual([r["toolCallId"] for r in turns[0]["toolResults"]], starts)
+                self.assertEqual(turns[1]["toolResults"], [])
 
     def test_same_client_observes_stream_and_can_abort_next_turn(self):
         with ExitStack() as stack:

@@ -35,6 +35,14 @@ python src/main.py --mode rpc --no-session --no-mcp
 
 历史系统指令及工具回执在 Pi 导出中以历史资料保存。只有带实测用量和供应商记录的纯文本回复会还原为 Pi 原生助手消息；较早的本地回复以可见的 `corps.assistant` 消息保留文本。导入的图片原件仍在原 Pi 文件中。
 
+### 恢复会话、粘贴图片与用量
+
+在终端运行 `python src/main.py chat --resume`，或在聊天中输入 `/resume`。输入名称的一部分即可筛选，方向键选择，Enter 打开，Esc 取消。自动化脚本可以用 `--resume <名称>` 直接打开已保存的会话。
+
+在草稿里按 Windows 的 Alt+V 或 macOS、Linux 的 Ctrl+V 可粘贴剪贴板图片。每张图片会显示一个可删除的附件标记，提交草稿时只发送保留的图片。每条消息最多四张，每张 PNG 不超过 2 MiB。此功能使用 Pillow 和操作系统的剪贴板后端，发送时需要支持图片的模型。
+
+`/usage` 显示整个会话各分支已记录的输入、输出、缓存、总 token 数及费用。括号显示提供该数字的助手消息数。供应商省略的值显示为 `unreported`。RPC 客户端可用 `get_session_stats` 读取同一组统计。
+
 ### Python 扩展
 
 将下面的文件保存为 `.corps/extensions/confirm_write.py`，在该项目下运行 `python src/main.py --trust-project`。模型请求 `write-file` 时，扩展会在原有工具权限检查之前询问用户。

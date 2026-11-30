@@ -283,6 +283,16 @@ class ChatCliCommandsMixin:
         print(f"{self.session.name} · {len(self.session.messages)} active messages · {len(self.session.entries)} entries")
         print(self.session_manager.get_session_path(self.session.name) if self.persist else "Ephemeral session")
 
+    def _cmd_usage(self, args):
+        stats = self.session.usage_stats()
+        print(f"Session usage (all branches, {stats['assistantMessages']} assistant messages)")
+        for key, value in {**stats["tokens"], "cost": stats["cost"]}.items():
+            if value is None:
+                print(f"{key}: unreported")
+            else:
+                reports = stats["usageReports"][key]
+                print(f"{key}: {value} ({reports}/{stats['assistantMessages']} messages reported)")
+
     def _cmd_tree(self, args):
         rows = list(self.session.entries.values())
         if not args.strip():
@@ -544,14 +554,10 @@ class ChatCliCommandsMixin:
         return False
 
     def _cmd_resume(self, args: str) -> bool:
-        files = self.session_manager.list_sessions()
-        if not args:
-            if not files:
-                print("No sessions to resume.")
-            else:
-                self._cmd_list_session("")
-        else:
-            self._cmd_load(args)
+        from session_picker import choose_session
+        name = args.strip() or choose_session(self.session_manager.list_sessions())
+        if name:
+            self._cmd_load(name)
         return False
 
     def _cmd_continue(self, args: str) -> bool:

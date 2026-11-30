@@ -129,8 +129,8 @@ async def run_terminal(cli):
                         if text.startswith(("/", "!")):
                             try:
                                 name = text[1:].split(None, 1) if text.startswith("/") else []
-                                if (name and cli.resources is not None and name[0] in cli.resources.commands
-                                        and name[0] not in cli._builtin_commands):
+                                if text.strip() == "/resume" or (name and cli.resources is not None
+                                        and name[0] in cli.resources.commands and name[0] not in cli._builtin_commands):
                                     await asyncio.to_thread(cli._handle_command, text)
                                 elif cli._handle_command(text):
                                     break
