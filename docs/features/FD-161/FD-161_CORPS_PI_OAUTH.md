@@ -1,7 +1,7 @@
 # FD-161: corps 补齐 pi 的 OAuth、包生态与协议兼容
 
 **Status:** In Progress
-**Revision:** 3
+**Revision:** 4
 **Priority:** Medium
 **Evidence policy:** Markdown
 **Review policy:** Independent
@@ -24,6 +24,9 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 - %% NEEDS_INPUT: 真实 OAuth 和模型协议验收依赖目标服务的测试账号和调用授权。先完成不依赖真实凭据的协议与本地实现。
 
 ## 当前进度
+
+- 1.1 已实现个人范围内的本地 Python 包安装、查看版本与导出项、更新、停用、启用和移除。保留原有目录链接；有版本清单的包使用独立副本。先验证候选版本，再在文件锁内核对并替换登记记录。`/reload` 构建候选资源成功后才交接现有资源。
+- `.venv/Scripts/python.exe -B -m unittest test_resource_packages test_python_extensions test_pi_runtime` 在隔离目录通过 29 项。实际 CLI 完成 1.0 安装、2.0 更新、3.0 注册失败、重启仍执行 2.0，以及停用、重新启用和移除。额外覆盖旧登记格式、名称冲突、无效主题与键位、更新竞争、链接文件和运行中重新加载失败。安装验收只验证资源加载及样例命令，不会运行第三方工具的实际业务操作。
 
 - 1.1、1.3 已接入本地 Python `tool_call` 和文本 `tool_result`。原生及轮换循环共用工具拦截、参数去重、既有权限检查与结果处理。终端、SDK 和 RPC 支持扩展对话框及通知；RPC 可发现并执行扩展命令、模板和 Skills，并显示文件来源。
 - 在隔离目录运行 `.venv/Scripts/python.exe -B -m unittest test_python_extensions test_native_agent_loop test_pi_runtime`，30 项通过。覆盖临时文件的允许写入、拒绝、取消、改参后去重、结果替换、真实终端输入和 RPC 子进程的超时、断线、过期响应。模型响应使用本地样例。扩展包清单、更多终端组件、其余 RPC 及各供应商的订阅验收仍待完成。

@@ -1,6 +1,7 @@
 """Discover local instructions and explicitly trusted Python resources."""
 
 import importlib.util
+from copy import copy
 import json
 import os
 import re
@@ -10,6 +11,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from extension_ui import ExtensionUI
+from resource_packages import PackageStore
 
 
 def config_dir():
@@ -42,20 +44,25 @@ def local_instruction(path, directory):
 
 
 class Resources:
-    def __init__(self, directory=None, *, trust_project=False, extensions=(), load_extensions=True):
+    def __init__(self, directory=None, *, trust_project=False, extensions=(), load_extensions=True,
+                 config_home=None, package_records=None):
         cwd = Path(directory or Path.cwd()).resolve()
         self.root = cwd
         self.project = next((path for path in (cwd, *cwd.parents) if (path / ".git").exists()), cwd)
-        self.home = config_dir()
+        self.home = Path(config_home or config_dir()).resolve()
         self.trust_project = trust_project
         self.extra_extensions = tuple(Path(path).expanduser().resolve() for path in extensions)
         self.load_extensions = load_extensions
         self.ui = ExtensionUI()
-        self.reload()
+        self._load(package_records)
 
     def reload(self):
-        if hasattr(self, "listeners"):
-            self.notify("shutdown")
+        candidate = copy(self)
+        candidate._load()
+        self.notify("shutdown")
+        self.__dict__ = candidate.__dict__
+
+    def _load(self, package_records=None):
         self.settings = {}
         self.keybindings = {}
         self.templates = {}
@@ -64,12 +71,21 @@ class Resources:
         self.listeners = {}
         self.skills = {}
         self.command_sources = {}
-        packages = self.packages()
+        store = PackageStore(self.home)
+        rows = store.records() if package_records is None else package_records
+        packages = {store.location(r): r for r in rows if r["enabled"]}
+        self.package_exports = {layer: {kind: [] for kind in ("tools", "commands", "prompts", "skills", "themes")}
+                                for layer in packages}
         layers = [self.home, *packages]
         if self.trust_project:
             layers.extend((self.project / ".pi", self.project / ".corps"))
         self.layers = layers
         for directory in layers:
+            exports = self.package_exports.get(directory)
+            if directory in packages and "snapshot" in packages[directory] and not directory.is_dir():
+                raise ValueError(f"Missing installed snapshot for {packages[directory]['name']}")
+            if exports is not None:
+                exports["themes"] = sorted(path.stem for path in (directory / "themes").glob("*.json"))
             settings = directory / "settings.json"
             if settings.is_file():
                 parsed = json.loads(load_text(settings))
@@ -86,11 +102,15 @@ class Resources:
                 metadata, body = frontmatter(load_text(path))
                 description = metadata.get("description") or (body.splitlines()[0] if body else "")
                 self.templates[path.stem] = (str(description), body)
+                if exports is not None:
+                    exports["prompts"].append(path.stem)
                 self.command_sources["prompt", path.stem] = self._source_info(path, directory, packages)
             for path in sorted((directory / "skills").glob("*/SKILL.md")) + sorted((directory / "skills").glob("*.md")):
                 metadata, body = frontmatter(load_text(path))
                 name = str(metadata.get("name") or (path.parent.name if path.name == "SKILL.md" else path.stem))
                 self.skills[name] = (str(metadata.get("description", "")), path, body)
+                if exports is not None:
+                    exports["skills"].append(name)
                 self.command_sources["skill", name] = self._source_info(path, directory, packages)
 
         instructions = []
@@ -114,7 +134,11 @@ class Resources:
             files.update(dict.fromkeys(self.extra_extensions))
             for path, layer in files.items():
                 before = set(self.commands)
+                before_tools = set(self.tools)
                 self._load_extension(path)
+                if layer in packages:
+                    self.package_exports[layer]["commands"].extend(sorted(self.commands.keys() - before))
+                    self.package_exports[layer]["tools"].extend(sorted(self.tools.keys() - before_tools))
                 for name in self.commands.keys() - before:
                     self.command_sources["extension", name] = self._source_info(path, layer, packages)
 
@@ -124,15 +148,16 @@ class Resources:
             info.update(source="cli", scope="temporary")
         elif directory in packages:
             info.update(source="local", origin="package", baseDir=str(directory))
+            row = packages[directory]
+            if "snapshot" in row:
+                info.update(packageName=row["name"], packageVersion=row["version"], packageSource=row["source"])
         elif directory != self.home:
             info["scope"] = "project"
         return info
 
     def packages(self):
-        registry = self.home / "packages.json"
-        if registry.is_file():
-            return [Path(path).resolve() for path in json.loads(load_text(registry))]
-        return []
+        store = PackageStore(self.home)
+        return [store.location(row) for row in store.records() if row["enabled"]]
 
     def theme(self, name):
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
@@ -141,7 +166,13 @@ class Resources:
                        if (layer / "themes" / f"{name}.json").is_file()), None)
         if origin is None:
             raise ValueError("Theme not found")
+        return self.read_theme(origin)
+
+    @staticmethod
+    def read_theme(origin):
         source = json.loads(load_text(origin))
+        if not isinstance(source, dict):
+            raise ValueError(f"Expected an object in {origin.name}")
         theme = {"accent": "cyan", "assistant": "blue"}
         for key in theme:
             value = source.get(key)
@@ -168,23 +199,7 @@ class Resources:
         raise ValueError(f"Unsupported key combination: {feature}")
 
     def set_package(self, directory, *, remove=False):
-        path = Path(directory).expanduser().resolve()
-        paths = self.packages()
-        if remove:
-            paths = [item for item in paths if item != path]
-        else:
-            if not path.is_dir():
-                raise ValueError("Choose an installed local package directory")
-            if path not in paths:
-                paths.append(path)
-        self.home.mkdir(parents=True, exist_ok=True)
-        temp = self.home / (".packages-" + uuid4().hex)
-        try:
-            with temp.open("x", encoding="utf-8") as stream:
-                json.dump([str(item) for item in paths], stream, indent=2)
-            os.replace(temp, self.home / "packages.json")
-        finally:
-            temp.unlink(missing_ok=True)
+        PackageStore(self.home).link(directory, remove=remove)
 
     def _load_extension(self, path):
         if path.suffix.lower() != ".py" or not path.is_file():
@@ -258,11 +273,15 @@ class Resources:
         return list(names.values())
 
     def register_command(self, name, description, handler):
+        if not callable(handler):
+            raise ValueError(f"Command handler must be callable: {name}")
         if name in self.commands or not re.fullmatch(r"[a-z][a-z0-9-]*", name):
             raise ValueError("Extension command name is invalid or already registered")
         self.commands[name] = (description, handler)
 
     def register_tool(self, name, description, handler):
+        if not callable(handler):
+            raise ValueError(f"Tool handler must be callable: {name}")
         if name in self.tools or not re.fullmatch(r"[a-z][a-z0-9-]*", name):
             raise ValueError("Extension tool name is invalid or already registered")
         self.tools[name] = (description, handler)

@@ -53,6 +53,24 @@ def setup(api):
 
 RPC 的 `get_commands` 返回扩展命令、提示模板和 Skills，以及从文件加载的命令来源。将 `/名称 参数` 作为 `prompt` 的 `message` 即可使用。移植进度见 [FD-161](docs/features/FD-161/FD-161_CORPS_PI_OAUTH.md)。
 
+### 本地扩展包
+
+开发期间，`package add <目录>` 会持续引用源目录。要让用户固定使用某个版本，在包根目录加入 `corps-package.json`，例如 `{"name": "reports", "version": "1.0"}`。将 Python 扩展放在 `extensions/`，提示模板、Skills 和主题分别放在 `prompts/`、`skills/` 和 `themes/`。这些目录可以随附资源文件。根目录还支持 `settings.json`、`keybindings.json`、`SYSTEM.md` 和 `APPEND_SYSTEM.md`。
+
+```shell
+python src/main.py package install ./reports
+python src/main.py package list
+python src/main.py package show reports
+python src/main.py package update reports
+python src/main.py package disable reports
+python src/main.py package enable reports
+python src/main.py package remove reports
+```
+
+`show` 显示安装来源、版本、启用状态及已登记的工具、命令、提示模板、Skills 和主题。`update reports ./reports-v2` 可以从另一个目录更新同名包。安装、更新和重新启用会执行受信任扩展的 `setup(api)`，并验证资源能与已启用的用户配置一起加载。验证失败时，下一次启动仍使用上次成功安装的版本。查询、停用和移除均可在扩展损坏时使用。
+
+新会话和成功执行 `/reload` 的终端采用新的包配置。移除会注销包并保留原始目录。旧版本的副本保存在用户配置目录的 `package-store/`，供仍在运行的会话读取；失败的安装副本会立即清理。
+
 `corps` 采用自适应的循环推理机制来执行用户任务：
 
 1.  **计划阶段 (Planning)**:

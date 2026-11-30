@@ -1,4 +1,5 @@
 import argparse
+import json
 import sys
 from pathlib import Path
 import os
@@ -127,9 +128,16 @@ def main():
     add_agent_options(chat_parser, suppress_defaults=True)
     chat_parser.add_argument("prompt", nargs="*", help="Prompt text for --print or --mode json")
 
-    packages = subparsers.add_parser("package", help="Manage locally installed resource packages")
-    packages.add_argument("action", choices=("list", "add", "remove"))
-    packages.add_argument("path", nargs="?")
+    packages = subparsers.add_parser("package", help="Manage local Python resource packages")
+    actions = packages.add_subparsers(dest="action", required=True)
+    actions.add_parser("list", help="List registered packages without loading extensions")
+    for action, help_text in (("add", "Link a live directory"), ("install", "Install a versioned local snapshot")):
+        actions.add_parser(action, help=help_text).add_argument("path")
+    update = actions.add_parser("update", help="Validate and switch to an updated package")
+    update.add_argument("package")
+    update.add_argument("source", nargs="?", help="Use this local directory instead of the recorded source")
+    for action in ("show", "enable", "disable", "remove"):
+        actions.add_parser(action).add_argument("package", help="Package name or registered source directory")
     subparsers.add_parser("auth", help="Manage OAuth for a configured public client")
     pi_import = subparsers.add_parser("import-pi", help="Import a local Pi JSONL session")
     pi_import.add_argument("file")
@@ -161,15 +169,32 @@ def main():
         return
 
     if args.mode == "package":
-        from resources import Resources
-        resources = Resources(load_extensions=False)
-        if args.action == "list":
-            for path in resources.packages():
-                print(path)
-        elif args.path:
-            resources.set_package(args.path, remove=args.action == "remove")
-        else:
-            parser.error("Provide a local package directory")
+        from resource_packages import PackageStore
+        from resources import config_dir
+        if unknown:
+            packages.error(f"Unexpected arguments: {' '.join(unknown)}")
+        store = PackageStore(config_dir())
+        try:
+            if args.action == "list":
+                for row in store.records():
+                    if "snapshot" in row:
+                        state = "enabled" if row["enabled"] else "disabled"
+                        print(f"{row['name']}\t{row['version']}\t{state}\t{row['source']}")
+                    else:
+                        print(row["source"] + ("" if row["enabled"] else "\tdisabled"))
+            elif args.action == "show":
+                row = store.find(store.records(), args.package)
+                print(json.dumps(row, ensure_ascii=False, indent=2))
+            elif args.action == "add":
+                store.link(args.path)
+            elif args.action in ("install", "update"):
+                with redirect_stdout(sys.stderr):
+                    row = store.install(args.path) if args.action == "install" else store.install(args.source, update=args.package)
+                print(f"{row['name']} {row['version']}")
+            else:
+                store.change(args.action, args.package)
+        except Exception as error:
+            packages.exit(1, f"Package {args.action} failed: {error}\n")
         return
     if args.mode == "auth":
         from auth_cli import main as auth_main

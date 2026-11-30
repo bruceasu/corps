@@ -5,7 +5,7 @@ import json
 import tempfile
 from pathlib import Path
 from dataclasses import dataclass, field
-from contextlib import contextmanager
+from _runtime.file_lock import file_lock
 from datetime import datetime
 from typing import List, Dict, Any, Optional
 from uuid import uuid4
@@ -214,25 +214,8 @@ class SessionManager:
             if path.is_file() and digest is not None and hashlib.sha256(path.read_bytes()).digest() == digest:
                 path.unlink()
 
-    @contextmanager
     def _write_lock(self):
-        lock_file = self.session_dir / ".write.lock"
-        with lock_file.open("a+b") as stream:
-            stream.seek(0)
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            try:
-                yield
-            finally:
-                stream.seek(0)
-                if os.name == "nt":
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        return file_lock(self.session_dir / ".write.lock")
 
     def load_session(self, name: str) -> ChatSession:
         path = self.get_session_path(name)
