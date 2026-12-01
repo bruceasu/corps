@@ -173,6 +173,7 @@ class ChatCli(ChatCliCommandsMixin):
         self._clipboard_images = {}
         self._stream_text = ""
         self.show_thinking = False
+        self._terminal_thinking = None
         self.system = system
         self.persist = True
         self.resources = None
@@ -325,7 +326,9 @@ class ChatCli(ChatCliCommandsMixin):
             checkpoint=self._checkpoint, control=control,
             on_delta=self.on_delta if native else None, final_usage=usage,
         )
-        self.session.add_message("assistant", answer, usage=usage)
+        reply = self.session.add_message("assistant", answer, usage=usage)
+        if self._terminal_thinking is not None:
+            self._terminal_thinking.finish(reply)
         self._checkpoint()
         if self.resources is not None:
             self.resources.notify("agent_end", answer=answer)
@@ -337,12 +340,28 @@ class ChatCli(ChatCliCommandsMixin):
             print(f"\n{answer}\n")
 
     def on_delta(self, kind, text):
+        if self._terminal_thinking is not None:
+            self._terminal_thinking.delta(kind, text)
+            if kind == "thinking":
+                return
         if kind == "text":
             self._stream_text += text
         elif kind == "thinking" and not self.show_thinking:
             return
         safe = "".join(char for char in text if char in "\t\n" or char.isprintable())
         print(safe, end="" if kind in {"text", "thinking"} else "\n", flush=True)
+
+    def on_tool_batch(self, row, batch):
+        if self._terminal_thinking is not None:
+            self._terminal_thinking.finish(row)
+
+    def on_retry(self, event):
+        if self._terminal_thinking is not None and event["type"] == "retry_attempt":
+            self._terminal_thinking.finish()
+
+    def on_context_compaction(self, event, *, overflow_error):
+        if self._terminal_thinking is not None and event.get("willRetry"):
+            self._terminal_thinking.finish()
 
     def use_resources(self, resources):
         self.resources = self.orchestrator.resources = resources
@@ -638,10 +657,11 @@ class ChatCli(ChatCliCommandsMixin):
 
     def on_action_started(self, action: Dict[str, Any]):
         self._stream_text = ""
+        kind = action.get("action", "tool")
         if self.console:
-            self.console.print(f"\n[bold green]>> Executing:[/] [cyan]{action['action']}:{action['name']}[/]")
+            self.console.print(f"\n[bold green]>> Executing:[/] [cyan]{escape(kind)}:{escape(action['name'])}[/]")
         else:
-            print(f"\n>> Executing: {action['action']}:{action['name']}")
+            print(f"\n>> Executing: {kind}:{action['name']}")
 
     def on_action_finished(self, action: Dict[str, Any], result: Dict[str, Any]):
         if result.get("ok"):

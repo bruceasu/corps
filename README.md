@@ -116,6 +116,10 @@ ui.set_working_indicator(["·", "●"], interval_ms=160)
 
 单个画格会静止显示，传入 `[]` 会保留文字并收起动画。`ui.set_working_visible(False)` 隐藏整行，传入 `True` 可在执行期间重新显示。分别调用 `ui.set_working_message()` 和 `ui.set_working_indicator()` 会还原预设文字 `Working` 和每 80 毫秒切换的动画。回合结束时提示自动消失，下一个回合沿用本次会话的设置，`/reload` 会还原预设。RPC 客户端无需处理这三个方法。
 
+如果模型返回思考内容，交互终端会在输入框上方为每段收起的内容显示 `Thinking...`。扩展可在命令或回合处理函数中调用 `ui.set_hidden_thinking_label("正在核对依据")`，同时更新当前分支已完成和仍在接收的段落。传入空字符串可隐藏标签文字，省略参数或成功执行 `/reload` 会恢复预设。
+
+按 Ctrl+T 或输入 `/thinking on` 可展开原文，`/thinking off` 会再次收起。内容超出显示区域时，Ctrl+PageUp 和 Ctrl+PageDown 可以翻页。思考原文和标签只保留在当前终端内存中。重新打开会话文件时只读回原有的回复和工具记录。RPC 客户端无需处理这个显示方法。
+
 交互终端的扩展可以用 `ui.set_header(factory)` 替换输入区的会话标题，用 `ui.set_footer(factory)` 替换底部状态行。工厂返回 prompt_toolkit 组件。例如，以下页尾会随 Git 分支切换更新。
 
 ```python

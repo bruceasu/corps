@@ -378,6 +378,8 @@ class ChatCliCommandsMixin:
         if value not in {"", "on", "off"}:
             raise ValueError("Usage: /thinking [on|off]")
         self.show_thinking = value == "on" if value else not self.show_thinking
+        if self._terminal_thinking is not None:
+            self._terminal_thinking.invalidate()
         print("Thinking output enabled." if self.show_thinking else "Thinking output hidden.")
 
     def _cmd_reload(self, args):

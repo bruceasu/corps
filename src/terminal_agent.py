@@ -21,6 +21,7 @@ from terminal_autocomplete import TerminalAutocomplete
 from terminal_draft import DraftPastes, normalize_text
 from terminal_footer import FooterData
 from terminal_indicator import WorkingIndicator
+from terminal_thinking import TerminalThinking
 from terminal_tools import ToolOutputHistory
 
 
@@ -116,18 +117,20 @@ def _prompt_color(value):
 
 
 @lru_cache(maxsize=8)
-def _prompt_style(accent, muted):
+def _prompt_style(accent, muted, thinking):
     return Style.from_dict({"prompt": _prompt_color(accent), "prompt-continuation": _prompt_color(muted),
                             "bottom-toolbar": _prompt_color(muted), "working.frame": _prompt_color(accent),
-                            "working.message": _prompt_color(muted)})
+                            "working.message": _prompt_color(muted), "thinking": "italic " + _prompt_color(thinking)})
 
 
 class TerminalExtensionView:
-    def __init__(self, prompt, cli):
+    def __init__(self, prompt, cli, thinking=None):
         self.prompt = prompt
         self.cli = cli
         self.theme = cli.theme
         self.tool_history = ToolOutputHistory(cli)
+        self.thinking = thinking or TerminalThinking(cli, self.invalidate)
+        self.thinking.invalidate = self.invalidate
         self.dialog_app = None
         self.statuses = {}
         self.widgets = {}
@@ -141,7 +144,8 @@ class TerminalExtensionView:
         self.attach(prompt)
 
     def attach(self, prompt):
-        prompt.style = DynamicStyle(lambda: _prompt_style(self.theme["accent"], self.theme.get("muted", self.theme["accent"])))
+        prompt.style = DynamicStyle(lambda: _prompt_style(self.theme["accent"], self.theme.get("muted", self.theme["accent"]),
+                                                          self.theme.get("thinkingText", self.theme["accent"])))
         above, below = self.panels["aboveEditor"], self.panels["belowEditor"]
         def status_line():
             return " ".join(" ".join(value.split()) for _, value in sorted(self.statuses.items()))
@@ -150,6 +154,7 @@ class TerminalExtensionView:
         prompt.layout.container = HSplit([
             ConditionalContainer(self.header, ~is_done & Condition(lambda: bool(self.header.children))),
             self.tool_history.attach(prompt),
+            self.thinking.attach(prompt),
             ConditionalContainer(Window(FormattedTextControl(self.working.render), height=1),
                                  ~is_done & Condition(lambda: self.working.shown)),
             ConditionalContainer(above, ~is_done & Condition(lambda: bool(above.children))),
@@ -398,6 +403,8 @@ async def run_terminal(cli):
         if closing or (control is not None and control.stop.is_set()):
             return
         method = fields["method"]
+        if method == "setHiddenThinkingLabel":
+            return view.thinking.set_label(fields.get("label"))
         if method == "addAutocompleteProvider":
             return autocomplete.add(fields["factory"])
         if method in ("setHeader", "setFooter"):
@@ -503,6 +510,7 @@ async def run_terminal(cli):
     with patch_stdout(), use_extension_ui(display):
         cli._refresh_tool_history = lambda: view.invalidate()
         cli._on_tools_expanded = lambda expanded: view.header_expanded(expanded)
+        cli._terminal_thinking = view.thinking
         try:
             install_autocomplete()
             while True:
@@ -545,6 +553,11 @@ async def run_terminal(cli):
                             print("Stopping after the current operation settles…")
                         elif text == "/tools":
                             cli._cmd_tools("")
+                        elif text.split(maxsplit=1)[:1] == ["/thinking"]:
+                            try:
+                                cli._cmd_thinking(text[len("/thinking"):])
+                            except ValueError as error:
+                                print(f"Error: {error}")
                         elif text.startswith(("/follow ", "/steer ")) or text and not text.startswith(("/", "!")):
                             followup = text.startswith("/follow ")
                             content = text.split(None, 1)[1] if text.startswith(("/follow ", "/steer ")) else text
@@ -573,7 +586,8 @@ async def run_terminal(cli):
                                 if reload_resources:
                                     view.reset()
                                     prompt = cli._prompt_session(pastes)
-                                    view = TerminalExtensionView(prompt, cli)
+                                    view = TerminalExtensionView(prompt, cli, view.thinking)
+                                    view.thinking.set_label(None)
                                     autocomplete = TerminalAutocomplete(prompt)
                                     install_autocomplete()
                             except Exception as error:
@@ -583,6 +597,7 @@ async def run_terminal(cli):
                             worker = start(text)
                 if worker is not None and worker in done:
                     view.working.set_active(False)
+                    view.thinking.finish()
                     try:
                         worker.result()
                     except Exception as error:
@@ -620,4 +635,5 @@ async def run_terminal(cli):
                 if isinstance(results[0], Exception):
                     print(f"Error: {results[0]}")
             cli._turn_control = None
+            cli._terminal_thinking = None
             view.reset()

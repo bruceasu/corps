@@ -1,7 +1,7 @@
 # FD-161: corps 补齐 pi 的 OAuth、包生态与协议兼容
 
 **Status:** In Progress
-**Revision:** 19
+**Revision:** 20
 **Priority:** Medium
 **Evidence policy:** Markdown
 **Review policy:** Independent
@@ -19,6 +19,9 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 
 ## Verification
 
+- Revision 20 在 Windows 执行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli test_resource_packages`，101 项全部通过，八个变更的 Python 文件通过内存编译。真实 Pi 和 corps RPC 进程均跳过标签更新并继续处理后续消息。另核对中文宽字换行、ANSI 颜色、分页、重试时丢弃旧片段。实体终端、Linux 与 macOS 待实测。
+- Revision 20 对照 Pi 1.0.2 的交互扩展上下文及助手消息组件，比较九次画面变化。覆盖已完成与串流中的回复、连续片段、只含空白的片段、多行标签、空标签、恢复预设，以及展开时改名后再次收起。
+- Windows 键盘管道驱动真实终端循环。合成模型先请求工具，再返回思考片段与答复。核对当前分支的历史与串流同步改名、Ctrl+T 展开后草稿和游标保留、重载回到默认标签、切换分支和新建会话时隔离内容，并检查临时会话文件没有两段思考原文。该用例还覆盖批次中包含一个未知工具时，终端显示失败回执并继续接收下一次回复。
 - Revision 19 最终在 Windows 执行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli test_resource_packages`，98 项全部通过，八个变更的 Python 文件通过内存编译。使用真实 Pi 与 corps RPC 进程核对登记补全后跳过工厂、没有额外协议消息。终端通过键盘输入管道验收，实体终端、Linux 和 macOS 待实测。
 - Revision 19 在 Windows 对照 Pi 1.0.2 交互模式的扩展上下文及编辑器。两端使用相同的示例提供器，核对工厂重建次序、查询与选用的委托次序、强制查询标志、合并后的符号触发及中日韩标点边界。Python 终端键盘用例覆盖内置指令和文件补全、强制查询后继续筛选、自定义多行替换及游标、过期异步结果、重载后区分配置登记和临时登记。
 - 退出时有进行中的异步查询，旧实现会先停止协程，提供器清理时读到的取消信号为假。用 Alt+Q 的键盘测试复现后，改为主提示结束时先通知提供器，原用例已通过。
@@ -56,7 +59,9 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 
 ## 当前进度
 
-- 1.1、1.3 扩展可通过 `add_autocomplete_provider(factory)` 给主输入框添加补全，接收 prompt_toolkit 的 `Document` 并返回 `Completion` 候选项。27 个公开扩展 UI 方法已有 22 个 Python 对应入口。下一步移植折叠思考内容的提示文字 `setHiddenThinkingLabel`。
+- 1.1、1.3 交互终端支持 `set_hidden_thinking_label(label)`。思考区可在模型输出期间展开和收起，按当前会话的可见分支显示。原文只保留在终端内存中，沿用现有会话文件和模型上下文格式。27 个公开扩展 UI 方法已有 23 个 Python 对应入口，下一步移植终端输入监听 `onTerminalInput`。
+- Python 终端通过 Ctrl+T 或 `/thinking` 整体展开纯文本。Pi 在每条回复内按 Markdown 排版以及鼠标单独展开一段的交互，留在终端工作项 1.3。
+- 1.1、1.3 扩展可通过 `add_autocomplete_provider(factory)` 给主输入框添加补全，接收 prompt_toolkit 的 `Document` 并返回 `Completion` 候选项。
 - 1.1、1.3 交互终端支持自定义页首和页尾。原有启动横幅保留在终端历史中，活动页首占用会话标题的位置。页尾按需读取可用供应商数量并监察 Git 分支，分支检查间隔约一秒。
 - 1.1、1.3 扩展可通过 `set_working_message`、`set_working_visible` 和 `set_working_indicator` 配置当前会话的执行提示。
 - 1.1、1.3 扩展可枚举、读取和切换主题。终端支持内置主题以及现有资源目录中的 Pi JSON 或 corps 双色主题。`system` 使用 Pi 在终端未报告颜色时的 ANSI 配色。跟随终端明暗切换、查询终端实际色盘、主题文件自动重载及跨平台实机显示仍待验证与补齐。

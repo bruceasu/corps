@@ -86,6 +86,11 @@ class ExtensionUI:
             raise ValueError("Working message must be text")
         self._request("setWorkingMessage", {} if message is None else {"message": message})
 
+    def set_hidden_thinking_label(self, label: str | None = None):
+        if label is not None and not isinstance(label, str):
+            raise ValueError("Hidden thinking label must be text")
+        self._request("setHiddenThinkingLabel", {} if label is None else {"label": label})
+
     def set_working_visible(self, visible: bool):
         if not isinstance(visible, bool):
             raise ValueError("Working visibility requires True or False")

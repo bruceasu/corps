@@ -434,6 +434,128 @@ class PythonExtensionTest(unittest.TestCase):
         self.assertIsNone(ui.get_theme("dark"))
         self.assertEqual(ui.set_theme("dark"), {"success": False, "error": "UI not available"})
 
+    def test_hidden_thinking_pages_and_discards_superseded_attempts(self):
+        from prompt_toolkit.formatted_text.utils import fragment_list_to_text
+        from chat import ChatCli
+        from terminal_thinking import TerminalThinking
+
+        cli = ChatCli("openai", "fixture", self.root / "knowledge", session_manager=self.agent.session_manager)
+        panel = cli._terminal_thinking = TerminalThinking(cli, Mock())
+        cli.on_delta("thinking", "failed attempt")
+        cli.on_retry({"type": "retry_attempt"})
+        cli.on_delta("thinking", "overflowed attempt")
+        cli.on_context_compaction({"willRetry": True}, overflow_error=True)
+        cli.on_delta("thinking", " \n")
+        self.assertEqual(panel.page(4, 2), [])
+        cli.on_delta("thinking", " first\nsecond ")
+        panel.finish(cli.session.add_message("assistant", "answer"))
+        cli.on_delta("thinking", "third")
+        panel.set_label("\x1b[31m一二三\x1b[0m")
+        tail = panel.page(4, 3)
+        self.assertEqual(fragment_list_to_text(tail), "三\n一二\n三")
+        self.assertTrue(all("ansired" in style for style, char in tail if char != "\n"))
+        panel.offset = 3
+        self.assertEqual(fragment_list_to_text(panel.page(4, 3)), "一二\n三\n一二")
+        cli.show_thinking = True
+        self.assertEqual(fragment_list_to_text(panel.page(80, 3)), "first\nsecond\nthird")
+        panel.finish()
+        self.assertEqual(fragment_list_to_text(panel.page(80, 3)), "first\nsecond")
+
+    def test_terminal_hidden_thinking_tracks_stream_branch_reload_and_draft(self):
+        from contextvars import copy_context
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from chat import ChatCli
+        from terminal_agent import run_terminal
+
+        ui = self.resources.ui
+        self.assertIsNone(ui.set_hidden_thinking_label("headless"))
+        self.assertRaises(ValueError, ui.set_hidden_thinking_label, 3)
+        cli = ChatCli("openai", "fixture", self.root / "knowledge", session_manager=self.agent.session_manager)
+        cli.history = None
+        cli.orchestrator = self.agent.orchestrator
+        self.resources.register_tool("inspect", "Inspect the fixture", lambda _: "ok")
+        cli.orchestrator._build_capability_index = lambda: {"candidates": [{"kind": "tool", "name": "extension:inspect"}]}
+        cli.requires_confirmation = lambda action: action.get("name") != "extension:inspect"
+        contexts, prompts = [], []
+        release = threading.Event()
+        def setup(_):
+            ui.set_hidden_thinking_label("COLLAPSED")
+            contexts.append(copy_context())
+        self.resources.register_command("label", "Set the thinking label", setup)
+        cli.use_resources(self.resources)
+
+        def reply(request, *, on_delta, **_):
+            if request.messages[-1].role == "user":
+                on_delta("thinking", "tool-note")
+                args = {"action": "tool", "name": "extension:inspect", "args": {}}
+                return LlmResult("", "openai", "fixture", 0, "tool_calls",
+                                 tool_calls=(LlmToolCall("fixture-call", "dispatch_tool", json.dumps(args)),
+                                             LlmToolCall("rejected", "unknown", "{}")))
+            on_delta("thinking", "reply-")
+            on_delta("thinking", "note")
+            if not release.wait(10):
+                raise TimeoutError("Fixture did not release the stream")
+            on_delta("text", "Answer")
+            return LlmResult("Answer", "openai", "fixture", 0, "stop")
+
+        original = PromptSession.prompt_async
+        async def observe(prompt, *args, **kwargs):
+            prompts.append(prompt)
+            return await original(prompt, *args, **kwargs)
+        def screen():
+            frame = prompts[-1].app.renderer.last_rendered_screen if prompts else None
+            return "" if frame is None else "\n".join("".join(row[x].char for x in sorted(row)).rstrip()
+                                                       for _, row in sorted(frame.data_buffer.items()))
+        async def until(check):
+            async def wait():
+                while not check():
+                    await asyncio.sleep(.01)
+            await asyncio.wait_for(wait(), 5)
+        async def exercise(pipe):
+            run = asyncio.create_task(run_terminal(cli))
+            try:
+                pipe.send_text("/label\rgo\r")
+                await until(lambda: screen().count("COLLAPSED") == 2)
+                self.assertNotIn("tool-note", screen())
+                self.assertNotIn("reply-note", screen())
+                pipe.send_text("draft\x1b[D")
+                await until(lambda: prompts[-1].default_buffer.document.text_after_cursor == "t")
+                await asyncio.to_thread(contexts[0].run, ui.set_hidden_thinking_label, "UPDATED")
+                await until(lambda: screen().count("UPDATED") == 2)
+                pipe.send_text("\x14")
+                await until(lambda: "tool-note" in screen() and "reply-note" in screen())
+                self.assertNotIn("UPDATED", screen())
+                release.set()
+                await until(lambda: cli._turn_control is None)
+                self.assertEqual(prompts[-1].default_buffer.document.text_before_cursor, "draf")
+                persisted = cli.session_manager.get_session_path(cli.session.name).read_text(encoding="utf-8")
+                self.assertNotIn("tool-note", persisted)
+                self.assertNotIn("reply-note", persisted)
+                self.assertIn("invalid tool request", persisted)
+                await asyncio.to_thread(contexts[0].run, ui.set_editor_text, "/thinking off")
+                pipe.send_text("\r")
+                await until(lambda: screen().count("UPDATED") == 2)
+                pipe.send_text("/reload\r")
+                await until(lambda: screen().count("Thinking...") == 2)
+                pipe.send_text("/tree 2\r")
+                await until(lambda: screen().count("Thinking...") == 1)
+                pipe.send_text("/new other-session\r")
+                await until(lambda: cli.session.name == "other-session" and "other-session" in screen())
+                self.assertNotIn("Thinking...", screen())
+                pipe.send_text("/exit\r")
+                await asyncio.wait_for(run, 4)
+            finally:
+                release.set()
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()), \
+                patch.dict(os.environ, {"TERM": "xterm"}), patch.object(PromptSession, "prompt_async", observe), \
+                patch("orchestrator.invoke_llm", side_effect=reply):
+            asyncio.run(exercise(pipe))
+
     def test_terminal_working_indicator_updates_without_disturbing_the_editor(self):
         from contextvars import copy_context
         from prompt_toolkit import PromptSession

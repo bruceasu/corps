@@ -784,6 +784,80 @@ console.log(JSON.stringify(trace));
         with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
             asyncio.run(exercise())
 
+    def test_hidden_thinking_labels_match_pi_for_completed_and_live_messages(self):
+        from types import SimpleNamespace
+        from prompt_toolkit.formatted_text.utils import fragment_list_to_text
+        from session import ChatSession
+        from terminal_thinking import TerminalThinking
+
+        upstream = Path(os.environ["CORPS_PI_CHECKOUT"]) / "packages/coding-agent"
+        script = r"""
+import {stripVTControlCharacters} from "node:util";
+import {InteractiveMode} from "./src/modes/interactive/interactive-mode.ts";
+import {AssistantMessageComponent} from "./src/modes/interactive/components/assistant-message.ts";
+import {initTheme} from "./src/modes/interactive/theme/theme.ts";
+initTheme("dark");
+const mode=Object.create(InteractiveMode.prototype);
+Object.assign(mode,{ui:{requestRender(){}},defaultHiddenThinkingLabel:"Thinking...",hiddenThinkingLabel:"Thinking...",
+    chatContainer:{children:[]}});
+const ui=mode.createExtensionUIContext(), trace=[];
+const think=thinking=>({type:"thinking",thinking});
+function message(content){return {role:"assistant",stopReason:"stop",content};}
+function create(content){return new AssistantMessageComponent(message(content),true,undefined,mode.hiddenThinkingLabel);}
+function snapshot(){
+    const components=[...mode.chatContainer.children,mode.streamingComponent].filter(Boolean);
+    trace.push(components.flatMap(c=>c.render(80).map(s=>stripVTControlCharacters(s).trim())
+        .filter(s=>s && s!=="SEPARATOR")).join("\n"));
+}
+const old=create([think("alpha"),think(" "),{type:"text",text:"SEPARATOR"},think("beta")]);
+mode.chatContainer.children.push(old); snapshot();
+ui.setHiddenThinkingLabel("檢查"); snapshot();
+const live=mode.streamingComponent=create([think("  ")]); snapshot();
+live.updateContent(message([think("gamma")]),true); snapshot();
+ui.setHiddenThinkingLabel(""); snapshot();
+old.setHideThinkingBlock(false); live.setHideThinkingBlock(false); snapshot();
+ui.setHiddenThinkingLabel("first\nsecond"); snapshot();
+old.setHideThinkingBlock(true); live.setHideThinkingBlock(true); snapshot();
+mode.chatContainer.children.push(live); mode.streamingComponent=undefined;
+ui.setHiddenThinkingLabel(); snapshot();
+console.log(JSON.stringify(trace));
+"""
+        with tempfile.TemporaryDirectory() as root:
+            env = {**os.environ, "PI_CODING_AGENT_DIR": root, "PI_OFFLINE": "1", "HOME": root, "USERPROFILE": root}
+            pi = subprocess.run([shutil.which("node"), "--import", (upstream / "src/experimental/source-resolver.ts").as_uri(),
+                                 "--input-type=module", "-e", script], cwd=upstream, env=env,
+                                capture_output=True, timeout=20)
+        self.assertEqual(pi.returncode, 0, pi.stderr.decode(errors="replace"))
+        cli = SimpleNamespace(session=ChatSession("sample"), show_thinking=False)
+        panel = TerminalThinking(cli, lambda: None)
+        trace = []
+        def snapshot():
+            trace.append(fragment_list_to_text(panel.page(80, 50)))
+        panel.delta("thinking", "alpha ")
+        panel.delta("thinking", " ")
+        panel.delta("text", "SEPARATOR")
+        panel.delta("thinking", "beta")
+        panel.finish(cli.session.add_message("assistant", "SEPARATOR"))
+        snapshot()
+        panel.set_label("檢查")
+        snapshot()
+        panel.delta("thinking", "  ")
+        snapshot()
+        panel.delta("thinking", "gamma")
+        snapshot()
+        panel.set_label("")
+        snapshot()
+        cli.show_thinking = True
+        snapshot()
+        panel.set_label("first\nsecond")
+        snapshot()
+        cli.show_thinking = False
+        snapshot()
+        panel.finish(cli.session.add_message("assistant", ""))
+        panel.set_label(None)
+        snapshot()
+        self.assertEqual(trace, json.loads(pi.stdout))
+
     def test_extension_display_updates_need_no_reply(self):
         with ExitStack() as stack:
             root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -796,6 +870,7 @@ console.log(JSON.stringify(trace));
         const unsupportedFactory = () => { throw Error("RPC invoked a header/footer factory"); };
         ui.setHeader(unsupportedFactory); ui.setFooter(unsupportedFactory); ui.setHeader(); ui.setFooter();
         ui.addAutocompleteProvider(unsupportedFactory);
+        ui.setHiddenThinkingLabel("Custom"); ui.setHiddenThinkingLabel(""); ui.setHiddenThinkingLabel();
         ui.setWidget("notes", undefined, {placement: "aboveEditor"});
         ui.setTitle("窗口"); ui.setEditorText("草稿\\r\\n\\tend"); ui.setEditorText("");
         ui.pasteToEditor("raw\\r\\n\\ttext");
@@ -828,6 +903,9 @@ console.log(JSON.stringify(trace));
         ui.set_header(factory)
         ui.set_footer(factory)
         ui.add_autocomplete_provider(factory)
+        ui.set_hidden_thinking_label("Custom")
+        ui.set_hidden_thinking_label("")
+        ui.set_hidden_thinking_label()
         ui.set_header()
         ui.set_footer()
         ui.set_widget("notes", None, placement="aboveEditor")
