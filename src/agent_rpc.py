@@ -13,7 +13,7 @@ from _runtime.llm_runtime import supports_native_tools
 from _runtime.model_catalog import THINKING_LEVELS, effective_thinking, rpc_model, rpc_models, thinking_efforts
 from _runtime.pi_session import MAX_IMAGE_BYTES, MAX_IMAGE_RECORD, image_attachment, pi_entry
 from _runtime.turn_control import TurnControl
-from extension_ui import use_extension_ui
+from extension_ui import DIALOG_METHODS, use_extension_ui
 from session import ChatSession
 
 
@@ -70,18 +70,20 @@ class RpcDialogs:
         self.closed = False
 
     def request(self, fields, turn):
+        if "widgetFactory" in fields:
+            return None
         dialog_id = str(uuid4())
         fields = fields.copy()
         signal = fields.pop("signal", None)
-        reply = Future()
+        reply = Future() if fields["method"] in DIALOG_METHODS else None
         try:
             with self.lock:
                 if self.closed or turn.stop.is_set() or signal is not None and signal.is_set():
                     return None
-                if fields["method"] != "notify":
+                if reply is not None:
                     self.pending[dialog_id] = (fields, reply)
                 self.send({"type": "extension_ui_request", "id": dialog_id, **fields})
-            if fields["method"] == "notify":
+            if reply is None:
                 return None
             timeout = fields.get("timeout")
             seconds = timeout / 1000 if timeout else None

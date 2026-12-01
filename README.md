@@ -85,7 +85,19 @@ def setup(api):
 
 终端和 RPC 支持 `api.ui.confirm/select/input/editor/notify`。终端用 ↑/↓ 或 j/k 选择，Enter 提交，Esc 或 Ctrl+C 取消。确认默认选中 No，可以输入 y 再按 Enter 同意。扩展编辑器可用 Ctrl+J 换行，Ctrl+G 调用已配置的外部编辑器。关闭扩展对话框后，主输入框恢复原有的草稿和游标。
 
-RPC 客户端用 `extension_ui_request.id` 回复对应的 `extension_ui_response`。未提供的 `placeholder`、`prefill` 和 `notifyType` 在请求中省略。提交空字符串会返回 `""`，取消会令输入、选择或编辑返回 `None`，确认返回 `False`。正整数 `timeout` 的单位是毫秒，0 表示持续等待。Python 扩展也可以向 `confirm`、`select`、`input` 传入 `signal=threading.Event()`，之后调用该事件的 `set()` 关闭对话框。SDK 用 `Agent(..., ui=display)` 提供界面回调。工具执行授权仍由 SDK 的 `confirm` 回调处理。
+RPC 客户端用 `extension_ui_request.id` 回应对话框，发送对应的 `extension_ui_response`。未提供的 `placeholder`、`prefill` 和 `notifyType` 在请求中省略。提交空字符串会返回 `""`，取消会令输入、选择或编辑返回 `None`，确认返回 `False`。正整数 `timeout` 的单位是毫秒，0 表示持续等待。Python 扩展也可以向 `confirm`、`select`、`input` 传入 `signal=threading.Event()`，之后调用该事件的 `set()` 关闭对话框。SDK 用 `Agent(..., ui=display)` 提供界面回调。工具执行授权仍由 SDK 的 `confirm` 回调处理。
+
+扩展命令和事件处理函数可以在同一次调用中更新界面和草稿。
+
+```python
+ui = api.ui
+ui.set_status("build", "正在编译")
+ui.set_widget("checks", ["单元测试已通过", "等待集成测试"], placement="belowEditor")
+ui.set_title("构建检查")
+ui.set_editor_text("请检查集成测试结果")
+```
+
+草稿可继续编辑，按 Enter 后发送。`set_status("build")`、`set_widget("checks")` 分别移除对应内容。同名组件会替换旧组件，默认在输入框上方，终端每个文本组件最多显示十条及截断提示。终端也接受 Python 工厂 `factory(app, theme)`，返回 prompt_toolkit 组件，组件可用 `dispose()` 释放资源。RPC 支持文本组件，客户端收到 `setStatus`、`setWidget`、`setTitle`、`set_editor_text` 或 `notify` 后可直接处理，无需回复。
 
 RPC 的 `get_commands` 返回扩展命令、提示模板和 Skills，以及从文件加载的命令来源。将 `/名称 参数` 作为 `prompt` 的 `message` 即可使用。移植进度见 [FD-161](docs/features/FD-161/FD-161_CORPS_PI_OAUTH.md)。
 

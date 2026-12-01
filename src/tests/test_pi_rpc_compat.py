@@ -452,6 +452,67 @@ def setup(api):
                 self.assertEqual(result["method"], "notify")
                 self.assertEqual(json.loads(result["message"]), [True, "two", "", "草稿", "new\ntext", None, None, None, False])
 
+    def test_extension_display_updates_need_no_reply(self):
+        with ExitStack() as stack:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            pi, corps = root / "display.ts", root / "display.py"
+            pi.write_text("""export default function (pi) {
+    pi.registerCommand("display", { description: "Update UI", handler: (_, {ui}) => {
+        ui.setStatus("build", "Running"); ui.setStatus("build", ""); ui.setStatus("build", undefined);
+        ui.setWidget("notes", ["one", "two"]); ui.setWidget("notes", [], {placement: "belowEditor"});
+        ui.setWidget("notes", () => { throw Error("RPC invoked a widget factory"); });
+        ui.setWidget("notes", undefined, {placement: "aboveEditor"});
+        ui.setTitle("窗口"); ui.setEditorText("草稿\\r\\n\\tend"); ui.setEditorText("");
+        ui.notify("done");
+    }});
+}""", encoding="utf-8")
+            corps.write_text("""def setup(api):
+    def update(_):
+        ui = api.ui
+        ui.set_status("build", "Running")
+        ui.set_status("build", "")
+        ui.set_status("build")
+        ui.set_widget("notes", ["one", "two"])
+        ui.set_widget("notes", [], placement="belowEditor")
+        def factory(app, theme):
+            raise AssertionError("RPC invoked a widget factory")
+        ui.set_widget("notes", factory)
+        ui.set_widget("notes", None, placement="aboveEditor")
+        ui.set_title("窗口")
+        ui.set_editor_text("草稿\\r\\n\\tend")
+        ui.set_editor_text("")
+        ui.notify("done")
+    api.register_command("display", "Update UI", update)
+""", encoding="utf-8")
+            expected = [
+                {"method": "setStatus", "statusKey": "build", "statusText": "Running"},
+                {"method": "setStatus", "statusKey": "build", "statusText": ""},
+                {"method": "setStatus", "statusKey": "build"},
+                {"method": "setWidget", "widgetKey": "notes", "widgetLines": ["one", "two"]},
+                {"method": "setWidget", "widgetKey": "notes", "widgetLines": [], "widgetPlacement": "belowEditor"},
+                {"method": "setWidget", "widgetKey": "notes", "widgetPlacement": "aboveEditor"},
+                {"method": "setTitle", "title": "窗口"},
+                {"method": "set_editor_text", "text": "草稿\r\n\tend"},
+                {"method": "set_editor_text", "text": ""},
+                {"method": "notify", "message": "done"},
+            ]
+            for client in self.clients(stack, root=root, extensions={"pi": pi, "corps": corps}):
+                client.send("prompt", message="/display")
+                ids = set()
+                for fields in expected:
+                    while True:
+                        record = client.next()
+                        if record["type"] == "extension_ui_request":
+                            break
+                        if record["type"] == "response":
+                            self.assertTrue(record["success"], record)
+                    request_id = record.pop("id")
+                    self.assertTrue(request_id)
+                    self.assertNotIn(request_id, ids)
+                    ids.add(request_id)
+                    self.assertEqual(record, {"type": "extension_ui_request", **fields})
+                self.assertTrue(client.request("get_state")["success"])
+
     def test_public_model_definitions_and_live_queue_state(self):
         with ExitStack() as stack:
             url, paused, release = stack.enter_context(fixture_endpoint())

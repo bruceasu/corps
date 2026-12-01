@@ -404,6 +404,119 @@ class PythonExtensionTest(unittest.TestCase):
         self.assertEqual(turns, ["go", "draft\nli*ne"])
         self.assertEqual(answers, [None])
 
+    def test_terminal_extension_display_layout_draft_and_reload(self):
+        from contextvars import copy_context
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.layout import FormattedTextControl, Window
+        from prompt_toolkit.output import DummyOutput
+        from chat import ChatCli
+        from terminal_agent import run_terminal
+
+        cli = ChatCli("openai", "fixture", self.root / "knowledge", session_manager=self.agent.session_manager)
+        cli.use_resources(self.resources)
+        cli.history = None
+        ui = self.resources.ui
+        prompts, titles, turns, contexts, disposed = [], [], [], [], []
+        pressed_enter = threading.Event()
+        class Output(DummyOutput):
+            def set_title(self, title):
+                titles.append(title)
+            def clear_title(self):
+                titles.append(None)
+        original = cli._prompt_session
+        def prompt_session():
+            prompt = original()
+            prompts.append(prompt)
+            return prompt
+        cli._prompt_session = prompt_session
+        def factory(app, theme):
+            self.assertIs(app, prompts[0].app)
+            self.assertEqual(theme, cli.theme)
+            ui.set_status("z", "SECOND")
+            component = Window(FormattedTextControl("CUSTOM"), height=1)
+            component.dispose = lambda: disposed.append("CUSTOM")
+            return component
+        def panel(_):
+            ui.set_widget("moving", factory)
+            ui.set_widget("notes", [f"ROW{i:02}" for i in range(12)], placement="belowEditor")
+            ui.set_status("a", "  FIRST\r\nphase  ")
+            ui.set_title("Panel")
+            ui.set_editor_text("start")
+        self.resources.register_command("panel", "Open panel", panel)
+
+        def turn(text, control, confirm):
+            turns.append(text)
+            if text == "start!":
+                contexts.append(copy_context())
+                ui.input("Modal")
+            else:
+                pressed_enter.set()
+        cli._complete_turn = turn
+
+        def screen():
+            frame = prompts[-1].app.renderer.last_rendered_screen if prompts else None
+            if frame is None:
+                return ""
+            return "\n".join("".join(row[x].char for x in sorted(row)).rstrip()
+                             for _, row in sorted(frame.data_buffer.items()))
+        async def until(condition):
+            async def poll():
+                while not condition():
+                    await asyncio.sleep(0.01)
+            await asyncio.wait_for(poll(), 5)
+
+        async def exercise(pipe):
+            run = asyncio.create_task(run_terminal(cli))
+            try:
+                pipe.send_text("/panel\r")
+                await until(lambda: "FIRST phase SECOND" in screen() and "start" in screen())
+                frame = screen()
+                self.assertLess(frame.index("CUSTOM"), frame.index("start"))
+                self.assertLess(frame.index("start"), frame.index("ROW00"))
+                self.assertLess(frame.index("ROW09"), frame.index("FIRST phase SECOND"))
+                self.assertIn("(widget truncated)", frame)
+                self.assertNotIn("ROW10", frame)
+                self.assertEqual(titles, ["Panel"])
+                self.assertEqual(turns, [])
+                pipe.send_text("!\r")
+                await until(lambda: contexts and not prompts[-1].app.is_running)
+                def replace():
+                    ui.set_widget("moving", ["MOVED"], placement="belowEditor")
+                    ui.set_widget("notes")
+                    ui.set_status("a")
+                    ui.set_editor_text("after\r\n\tmodal")
+                await asyncio.to_thread(contexts[0].run, replace)
+                pipe.send_text("reply\r")
+                await until(lambda: "MOVED" in screen() and "modal" in screen() and cli._turn_control is None)
+                self.assertLess(screen().index("modal"), screen().index("MOVED"))
+                self.assertNotIn("FIRST", screen())
+                self.assertNotIn("CUSTOM", screen())
+                self.assertNotIn("ROW00", screen())
+                self.assertEqual(disposed, ["CUSTOM"])
+                old = prompts[-1].default_buffer.document
+                self.assertEqual((old.text, old.cursor_position), ("after\n    modal", len("after\n    modal")))
+                await asyncio.to_thread(contexts[0].run, ui.set_editor_text, "")
+                self.assertEqual(prompts[-1].default_buffer.text, "")
+                self.assertEqual(turns, ["start!"])
+                pipe.send_text("typed\r")
+                self.assertTrue(await asyncio.to_thread(pressed_enter.wait, 3))
+                await until(lambda: cli._turn_control is None)
+                pipe.send_text("/reload\r")
+                await until(lambda: len(prompts) == 2 and prompts[-1].app.is_running and screen())
+                self.assertNotIn("MOVED", screen())
+                self.assertNotIn("SECOND", screen())
+                self.assertEqual(titles, ["Panel", None])
+                pipe.send_text("/exit\r")
+                await asyncio.wait_for(run, 3)
+            finally:
+                pipe.send_text("\x03")
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+        with patch.dict(os.environ, {"TERM": "xterm"}), create_pipe_input() as pipe, \
+                create_app_session(input=pipe, output=Output()):
+            asyncio.run(exercise(pipe))
+
     def test_terminal_extension_editor_reads_back_external_changes_before_submit(self):
         import shlex
         from prompt_toolkit import PromptSession

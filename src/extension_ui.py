@@ -1,10 +1,11 @@
-"""Synchronous Python extension dialogs, scoped to the calling session thread."""
+"""Python extension UI, scoped to the calling session thread."""
 
 from contextlib import contextmanager
 from contextvars import ContextVar
 
 
 _display = ContextVar("corps_extension_display", default=None)
+DIALOG_METHODS = frozenset(("select", "confirm", "input", "editor"))
 
 
 @contextmanager
@@ -59,3 +60,29 @@ class ExtensionUI:
         if level not in (None, "info", "warning", "error"):
             raise ValueError("Unknown notification level")
         self._request("notify", {"message": message, **({"notifyType": level} if level else {})})
+
+    def set_status(self, key: str, text: str | None = None):
+        fields = {"statusKey": key}
+        if text is not None:
+            fields["statusText"] = text
+        self._request("setStatus", fields)
+
+    def set_widget(self, key: str, content=None, *, placement=None):
+        fields = {"widgetKey": key}
+        if placement is not None:
+            if placement not in ("aboveEditor", "belowEditor"):
+                raise ValueError("Widget placement must be aboveEditor or belowEditor")
+            fields["widgetPlacement"] = placement
+        if callable(content):
+            fields["widgetFactory"] = content
+        elif content is not None:
+            if not isinstance(content, (list, tuple)) or not all(isinstance(line, str) for line in content):
+                raise ValueError("Provide widget text lines or a component factory")
+            fields["widgetLines"] = list(content)
+        self._request("setWidget", fields)
+
+    def set_title(self, title: str):
+        self._request("setTitle", {"title": title})
+
+    def set_editor_text(self, text: str):
+        self._request("set_editor_text", {"text": text})

@@ -2,16 +2,19 @@
 
 import asyncio
 from math import ceil
+from threading import get_ident
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.application import run_in_terminal
 from prompt_toolkit.document import Document
+from prompt_toolkit.filters import Condition, is_done
 from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.layout import ConditionalContainer, FormattedTextControl, HSplit, Window, to_container
 from prompt_toolkit.patch_stdout import patch_stdout
 from prompt_toolkit.utils import is_dumb_terminal
 
 from _runtime.turn_control import TurnControl
-from extension_ui import use_extension_ui
+from extension_ui import DIALOG_METHODS, use_extension_ui
 
 
 def _dialog_choices(keys, options, confirm):
@@ -89,7 +92,85 @@ async def _read_until_cancelled(read, cancelled):
         await asyncio.gather(task, return_exceptions=True)
 
 
-async def terminal_dialog(fields, *, stopped=None):
+class TerminalExtensionView:
+    def __init__(self, prompt):
+        self.prompt = prompt
+        self.dialog_app = None
+        self.statuses = {}
+        self.widgets = {}
+        self.panels = {placement: HSplit([]) for placement in ("aboveEditor", "belowEditor")}
+        self.title_set = False
+        self.attach(prompt)
+
+    def attach(self, prompt):
+        above, below = self.panels["aboveEditor"], self.panels["belowEditor"]
+        status = Window(FormattedTextControl(lambda: " ".join(self.statuses[k] for k in sorted(self.statuses))),
+                        height=1, style="class:bottom-toolbar")
+        prompt.layout.container = HSplit([
+            ConditionalContainer(above, ~is_done & Condition(lambda: bool(above.children))),
+            prompt.layout.container,
+            ConditionalContainer(below, ~is_done & Condition(lambda: bool(below.children))),
+            ConditionalContainer(status, ~is_done & Condition(lambda: bool(self.statuses))),
+        ])
+
+    def set_widget(self, fields, theme):
+        key = fields["widgetKey"]
+        self.remove_widget(key)
+        component = None
+        if "widgetFactory" in fields:
+            component = fields["widgetFactory"](self.prompt.app, theme)
+        elif "widgetLines" in fields:
+            lines = fields["widgetLines"]
+            visible = lines[:10]
+            if len(lines) > 10:
+                visible.append("... (widget truncated)")
+            if visible:
+                component = Window(FormattedTextControl("\n".join(visible)), dont_extend_height=True, wrap_lines=True)
+
+        container = to_container(component) if component is not None else None
+        if container is not None:
+            panel = self.panels[fields.get("widgetPlacement", "aboveEditor")]
+            panel.children.append(container)
+            self.widgets[key] = (panel, container, component)
+
+    def remove_widget(self, key):
+        previous = self.widgets.pop(key, None)
+        if previous is not None:
+            panel, container, component = previous
+            panel.children.remove(container)
+            dispose = getattr(component, "dispose", None)
+            if dispose:
+                dispose()
+
+    def reset(self):
+        for key in list(self.widgets):
+            self.remove_widget(key)
+        self.statuses.clear()
+        if self.title_set:
+            self.prompt.output.clear_title()
+            self.prompt.output.flush()
+            self.title_set = False
+
+    def update(self, fields, theme):
+        method = fields["method"]
+        if method == "setStatus":
+            key = fields["statusKey"]
+            if "statusText" in fields:
+                self.statuses[key] = " ".join(fields["statusText"].split())
+            else:
+                self.statuses.pop(key, None)
+        elif method == "setWidget":
+            self.set_widget(fields, theme)
+        elif method == "setTitle":
+            self.prompt.output.set_title("".join(ch for ch in fields["title"] if ch.isprintable()))
+            self.prompt.output.flush()
+            self.title_set = True
+        self.prompt.app.invalidate()
+        if self.dialog_app is not None:
+            self.dialog_app.invalidate()
+
+
+async def terminal_dialog(fields, *, stopped=None, view=None):
     method = fields["method"]
     if method == "notify":
         print(fields["message"], flush=True)
@@ -145,6 +226,9 @@ async def terminal_dialog(fields, *, stopped=None):
     prompt = PromptSession(multiline=method == "editor", key_bindings=keys,
                            rprompt=remaining if timeout else None, refresh_interval=0.25 if timeout else 0)
     prompt.app.timeoutlen = 0.15
+    if view is not None:
+        view.attach(prompt)
+        view.dialog_app = prompt.app
     try:
         read = prompt.prompt_async(label, default=fields.get("prefill", ""),
                                    placeholder=fields.get("placeholder", ""))
@@ -154,11 +238,16 @@ async def terminal_dialog(fields, *, stopped=None):
         return choose(value) if choose and value is not None else value
     except (EOFError, KeyboardInterrupt, asyncio.TimeoutError):
         return None
+    finally:
+        if view is not None:
+            view.dialog_app = None
 
 
 async def run_terminal(cli):
     prompt = cli._prompt_session()
+    view = TerminalExtensionView(prompt)
     loop = asyncio.get_running_loop()
+    loop_thread = get_ident()
     reader = None
     worker = None
     control = None
@@ -169,21 +258,43 @@ async def run_terminal(cli):
     reading_chat = False
     closing = False
 
-    async def read_chat(draft):
+    async def read_chat():
         nonlocal reading_chat
         reading_chat = True
         try:
-            return await prompt.prompt_async(cli._build_prompt_label, default=draft)
+            return await prompt.prompt_async(cli._build_prompt_label, default=reader_draft)
         finally:
             reading_chat = False
 
-    async def show_dialog(fields):
+    def update_display(fields):
+        nonlocal resume_draft, reader_draft
+        if closing or (control is not None and control.stop.is_set()):
+            return
+        method = fields["method"]
+        if method in ("setStatus", "setWidget", "setTitle"):
+            view.update(fields, cli.theme)
+        elif method == "set_editor_text":
+            text = fields["text"].replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+            if reader is not None and not reader.done() and dialog is None:
+                if reading_chat:
+                    buffer = prompt.default_buffer
+                    buffer.cancel_completion()
+                    if buffer.text != text:
+                        buffer.save_to_undo_stack()
+                    buffer.document = Document(text, len(text))
+                else:
+                    reader_draft = text
+            else:
+                resume_draft = text
+        elif method == "notify":
+            print(fields["message"], flush=True)
+
+    async def handle_display(fields):
         nonlocal dialog, resume_draft
+        if fields["method"] not in DIALOG_METHODS:
+            return update_display(fields)
         async with dialog_lock:
             if closing or (control is not None and control.stop.is_set()):
-                return None
-            if fields["method"] == "notify":
-                print(fields["message"], flush=True)
                 return None
             dialog = asyncio.current_task()
             try:
@@ -193,14 +304,18 @@ async def run_terminal(cli):
                     resume_draft = prompt.default_buffer.document if reading_chat else reader_draft
                     reader.cancel()
                     await asyncio.gather(reader, return_exceptions=True)
-                return await terminal_dialog(fields, stopped=control.stop.is_set if control else None)
+                return await terminal_dialog(fields, stopped=control.stop.is_set if control else None, view=view)
             except asyncio.CancelledError:
                 return None
             finally:
                 dialog = None
 
     def display(fields):
-        return asyncio.run_coroutine_threadsafe(show_dialog(fields), loop).result()
+        if get_ident() == loop_thread:
+            if fields["method"] in DIALOG_METHODS:
+                raise RuntimeError("Open extension dialogs from a command or turn handler")
+            return update_display(fields)
+        return asyncio.run_coroutine_threadsafe(handle_display(fields), loop).result()
 
     def start(text):
         def confirm(action):
@@ -228,7 +343,7 @@ async def run_terminal(cli):
                         reader_draft, resume_draft = resume_draft, None
                     else:
                         reader_draft, cli._next_draft = cli._next_draft, ""
-                    reader = asyncio.create_task(read_chat(reader_draft))
+                    reader = asyncio.create_task(read_chat())
                 pending = {reader} if worker is None else {reader, worker}
                 done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
                 if reader in done:
@@ -273,13 +388,16 @@ async def run_terminal(cli):
                         if text.startswith(("/", "!")):
                             try:
                                 name = text[1:].split(None, 1) if text.startswith("/") else []
-                                if text.strip() == "/resume" or (name and cli.resources is not None
+                                reload_resources = bool(name and name[0].lower() == "reload")
+                                if text.strip() == "/resume" or reload_resources or (name and cli.resources is not None
                                         and name[0] in cli.resources.commands and name[0] not in cli._builtin_commands):
                                     await asyncio.to_thread(cli._handle_command, text)
                                 elif cli._handle_command(text):
                                     break
-                                if text == "/reload":
+                                if reload_resources:
+                                    view.reset()
                                     prompt = cli._prompt_session()
+                                    view = TerminalExtensionView(prompt)
                             except Exception as error:
                                 print(f"Error: {error}")
                         else:
@@ -319,3 +437,4 @@ async def run_terminal(cli):
                 if isinstance(results[0], Exception):
                     print(f"Error: {results[0]}")
             cli._turn_control = None
+            view.reset()
