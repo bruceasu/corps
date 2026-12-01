@@ -16,11 +16,12 @@ from prompt_toolkit.styles import DynamicStyle, Style
 from prompt_toolkit.utils import is_dumb_terminal
 
 from _runtime.turn_control import TurnControl
-from extension_ui import DIALOG_METHODS, use_extension_ui
+from extension_ui import DIALOG_METHODS, TerminalInputListeners, use_extension_ui
 from terminal_autocomplete import TerminalAutocomplete
 from terminal_draft import DraftPastes, normalize_text
 from terminal_footer import FooterData
 from terminal_indicator import WorkingIndicator
+from terminal_input import attach_terminal_input
 from terminal_thinking import TerminalThinking
 from terminal_tools import ToolOutputHistory
 
@@ -129,6 +130,8 @@ class TerminalExtensionView:
         self.cli = cli
         self.theme = cli.theme
         self.tool_history = ToolOutputHistory(cli)
+        resources = getattr(cli, "resources", None)
+        self.input_listeners = TerminalInputListeners(resources.terminal_input_listeners if resources else None)
         self.thinking = thinking or TerminalThinking(cli, self.invalidate)
         self.thinking.invalidate = self.invalidate
         self.dialog_app = None
@@ -144,6 +147,7 @@ class TerminalExtensionView:
         self.attach(prompt)
 
     def attach(self, prompt):
+        attach_terminal_input(prompt, self.input_listeners)
         prompt.style = DynamicStyle(lambda: _prompt_style(self.theme["accent"], self.theme.get("muted", self.theme["accent"]),
                                                           self.theme.get("thinkingText", self.theme["accent"])))
         above, below = self.panels["aboveEditor"], self.panels["belowEditor"]
@@ -240,6 +244,7 @@ class TerminalExtensionView:
                 dispose()
 
     def reset(self):
+        self.input_listeners.clear()
         self.working.set_active(False)
         for name in list(self.bars):
             try:
@@ -403,6 +408,8 @@ async def run_terminal(cli):
         if closing or (control is not None and control.stop.is_set()):
             return
         method = fields["method"]
+        if method == "onTerminalInput":
+            return view.input_listeners.add(fields["handler"])
         if method == "setHiddenThinkingLabel":
             return view.thinking.set_label(fields.get("label"))
         if method == "addAutocompleteProvider":
@@ -507,10 +514,18 @@ async def run_terminal(cli):
 
         return asyncio.create_task(asyncio.to_thread(cli._complete_turn, text, control, confirm))
 
+    def attach_picker_input(picker):
+        # The synchronous session picker reads on a worker thread. Run extensions on the UI loop.
+        async def dispatch(data):
+            return view.input_listeners.dispatch(data)
+        attach_terminal_input(picker, view.input_listeners,
+                              lambda data: asyncio.run_coroutine_threadsafe(dispatch(data), loop).result())
+
     with patch_stdout(), use_extension_ui(display):
         cli._refresh_tool_history = lambda: view.invalidate()
         cli._on_tools_expanded = lambda expanded: view.header_expanded(expanded)
         cli._terminal_thinking = view.thinking
+        cli._attach_picker_input = attach_picker_input
         try:
             install_autocomplete()
             while True:
@@ -636,4 +651,5 @@ async def run_terminal(cli):
                     print(f"Error: {results[0]}")
             cli._turn_control = None
             cli._terminal_thinking = None
+            cli._attach_picker_input = None
             view.reset()

@@ -237,6 +237,7 @@ class PiRuntimeTest(unittest.TestCase):
 
     def test_terminal_resume_command_opens_selected_session_inside_running_loop(self):
         import asyncio
+        from threading import get_ident
         from prompt_toolkit.application import create_app_session
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.output import DummyOutput
@@ -250,6 +251,15 @@ class PiRuntimeTest(unittest.TestCase):
             sessions.save_session(ChatSession("project-old"))
             cli = ChatCli("openai", "fixture", root / "knowledge", session_manager=sessions)
             cli.console = None
+            resources = Resources(root, config_home=root / "config")
+            ui_thread = get_ident()
+            callback_threads = []
+            def remap(data):
+                if data == "#":
+                    callback_threads.append(get_ident())
+                    return {"data": "old"}
+            resources.register_command("map-key", "Map a picker key", lambda _: resources.ui.on_terminal_input(remap))
+            cli.use_resources(resources)
             opened, selected = Event(), Event()
             pick = session_picker.pick_from_names
 
@@ -262,9 +272,9 @@ class PiRuntimeTest(unittest.TestCase):
             async def scenario(pipe):
                 task = asyncio.create_task(run_terminal(cli))
                 try:
-                    pipe.send_text("/resume\r")
+                    pipe.send_text("/map-key\r/resume\r")
                     self.assertTrue(await asyncio.to_thread(opened.wait, 3))
-                    pipe.send_text("old\r")
+                    pipe.send_text("#\r")
                     self.assertTrue(await asyncio.to_thread(selected.wait, 3))
                     pipe.send_text("/exit\r")
                     await asyncio.wait_for(task, 3)
@@ -276,11 +286,13 @@ class PiRuntimeTest(unittest.TestCase):
             class TerminalOutput(DummyOutput):
                 stdout = sys.stdout
 
-            with create_pipe_input() as pipe, create_app_session(input=pipe, output=TerminalOutput()), \
+            with patch.dict(os.environ, {"TERM": "dumb"}), create_pipe_input() as pipe, \
+                 create_app_session(input=pipe, output=TerminalOutput()), \
                  patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stdout, "isatty", return_value=True), \
                  patch("session_picker.pick_from_names", side_effect=choose):
                 asyncio.run(scenario(pipe))
             self.assertEqual(cli.session.name, "project-old")
+            self.assertEqual(callback_threads, [ui_thread])
 
     def test_clipboard_image_is_only_attached_when_its_draft_marker_is_submitted(self):
         from chat import ChatCli

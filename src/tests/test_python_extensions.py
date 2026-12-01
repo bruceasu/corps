@@ -434,6 +434,145 @@ class PythonExtensionTest(unittest.TestCase):
         self.assertIsNone(ui.get_theme("dark"))
         self.assertEqual(ui.set_theme("dark"), {"success": False, "error": "UI not available"})
 
+    def test_terminal_input_faults_and_unsubscribe_stay_local(self):
+        from extension_ui import TerminalInputListeners
+
+        setup = TerminalInputListeners()
+        def uppercase(data):
+            return {"data": data.upper()}
+        remove_setup = setup.add(uppercase)
+        one, two = TerminalInputListeners(setup), TerminalInputListeners(setup)
+        awaitable_calls = []
+        async def invalid_async(data):
+            awaitable_calls.append(data)
+        one.add(invalid_async)
+        one.add(lambda _: {"data": 7})
+        with patch("builtins.print") as report:
+            self.assertEqual(one.dispatch("a"), "A")
+            self.assertEqual(one.dispatch("b"), "B")
+            self.assertEqual(report.call_count, 2)
+        self.assertEqual(awaitable_calls, [])
+        one.add(uppercase)()
+        self.assertEqual(one.dispatch("a"), "a")
+        self.assertEqual(two.dispatch("a"), "A")
+        remove_setup()
+        self.assertEqual(two.dispatch("a"), "a")
+
+    def test_terminal_input_setup_runtime_typeahead_modal_and_reload(self):
+        from contextvars import copy_context
+        from types import SimpleNamespace
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from chat import ChatCli
+        from terminal_agent import run_terminal
+
+        ui = self.resources.ui
+        self.assertIsNone(ui.on_terminal_input(lambda _: self.fail("Headless input"))())
+        with self.assertRaises(ValueError):
+            ui.on_terminal_input(None)
+        extension = self.root / "keys.py"
+        extension.write_text("from fixture_terminal_keys import setup\n", encoding="utf-8")
+        self.resources.extra_extensions = (extension,)
+        seen, prompts, snapshots, contexts, answers, turns, subscriptions = [], [], [], [], [], [], []
+        reject = False
+        def setup(api):
+            def base(data):
+                seen.append(data)
+                if data == "|":
+                    snapshots.append(api.ui.get_editor_text())
+                    return {"consume": True}
+                if data.startswith("\x1b[200~"):
+                    return {"data": data.replace("paste", "替換")}
+                return {"^": {"data": "x"}, "\x1bx": {"data": "中"}, "\x1b[97;5u": {"data": "K"},
+                        "\x1b[15~": {"data": "\x1b[D"}, "\x1b]unfinished": {"data": "T"}}.get(data)
+            subscriptions.append(api.ui.on_terminal_input(base))
+            def extra(_):
+                contexts.append(copy_context())
+                subscriptions.append(api.ui.on_terminal_input(lambda d: {"data": "Z"} if d == "x" else None))
+            api.register_command("extra", "Add keys", extra)
+            api.register_command("ask-key", "Open dialog", lambda _: answers.append(api.ui.input("Modal")))
+            if reject:
+                raise ValueError("fixture reload failed")
+        original = PromptSession.prompt_async
+        async def observe(prompt, *args, **kwargs):
+            prompts.append(prompt)
+            return await original(prompt, *args, **kwargs)
+        async def until(check):
+            async def poll():
+                while not check():
+                    await asyncio.sleep(.005)
+            await asyncio.wait_for(poll(), 5)
+        async def exercise(pipe, cli):
+            nonlocal reject
+            run = asyncio.create_task(run_terminal(cli))
+            try:
+                pipe.send_text("/extra\r^|")
+                await until(lambda: snapshots)
+                self.assertEqual(snapshots, ["Z"])
+                main = prompts[-1]
+                pipe.send_text("\x1bx\x1b[15~a")
+                await until(lambda: main.default_buffer.text == "Za中")
+                self.assertEqual(main.default_buffer.document.text_after_cursor, "中")
+                pipe.send_text("\x1b[97;")
+                await asyncio.sleep(.01)
+                pipe.send_text("5u")
+                await until(lambda: main.default_buffer.text == "ZaK中")
+                paste = "\x1b[200~paste\nline\x1b[201~"
+                pipe.send_text(paste)
+                await until(lambda: "替換\nline" in main.default_buffer.text)
+                self.assertEqual(seen.count(paste), 1)
+                self.assertEqual(turns, [])
+                call = lambda fn, *args: asyncio.to_thread(contexts[0].run, fn, *args)
+                await call(ui.set_editor_text, "")
+                seen.clear()
+                pipe.send_text("\x1b[120ux\x1b[120;1:3u\x1b[6;20;5t\x1b[?997;1n|")
+                await until(lambda: len(snapshots) == 2)
+                self.assertEqual(snapshots[-1], "x")
+                self.assertEqual(seen, ["\x1b[120u", "\x1b[120;1:3u", "\x1b[6;20;5t", "|"])
+                pipe.send_text("\x1b]unfinished")
+                await until(lambda: main.default_buffer.text == "xT")
+                await call(ui.set_editor_text, "")
+                pipe.send_text("/ask-key\r")
+                await until(lambda: prompts[-1] is not main and prompts[-1].app.is_running)
+                pipe.send_text("^\r")
+                await until(lambda: answers and prompts[-1] is main and main.app.is_running)
+                self.assertEqual(answers, ["Z"])
+                reject = True
+                pipe.send_text("/reload\r^|")
+                await until(lambda: len(snapshots) == 3)
+                self.assertEqual(snapshots[-1], "Z")
+                reject = False
+                await call(ui.set_editor_text, "")
+                pipe.send_text("/reload\r^|")
+                await until(lambda: len(snapshots) == 4)
+                self.assertEqual(snapshots[-1], "x")
+                subscriptions[0]()  # Old declaration and command unsubscriptions leave the new generation intact.
+                subscriptions[1]()
+                pipe.send_text("^|")
+                await until(lambda: len(snapshots) == 5)
+                self.assertEqual(snapshots[-1], "xx")
+                subscriptions[-1]()
+                subscriptions[-1]()
+                pipe.send_text("^|")
+                await until(lambda: prompts[-1].default_buffer.text == "xx^|")
+                await call(ui.set_editor_text, "")
+                pipe.send_text("/exit\r")
+                await asyncio.wait_for(run, 4)
+            finally:
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+        with patch.dict(sys.modules, {"fixture_terminal_keys": SimpleNamespace(setup=setup)}), \
+                patch.dict(os.environ, {"TERM": "xterm"}), create_pipe_input() as pipe, \
+                create_app_session(input=pipe, output=DummyOutput()), patch.object(PromptSession, "prompt_async", observe):
+            self.resources.reload()
+            cli = ChatCli("openai", "fixture", self.root / "knowledge", session_manager=self.agent.session_manager)
+            cli.use_resources(self.resources)
+            cli.history = None
+            cli._complete_turn = lambda text, *_: turns.append(text)
+            asyncio.run(exercise(pipe, cli))
+
     def test_hidden_thinking_pages_and_discards_superseded_attempts(self):
         from prompt_toolkit.formatted_text.utils import fragment_list_to_text
         from chat import ChatCli

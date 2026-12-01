@@ -174,6 +174,7 @@ class ChatCli(ChatCliCommandsMixin):
         self._stream_text = ""
         self.show_thinking = False
         self._terminal_thinking = None
+        self._attach_picker_input = None
         self.system = system
         self.persist = True
         self.resources = None

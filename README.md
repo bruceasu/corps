@@ -133,6 +133,22 @@ ui.set_footer(branch_footer)
 
 页首工厂接收 `(app, theme)`。组件可用 `set_expanded(bool)` 跟随 Ctrl+O 的展开状态。页尾工厂还会收到 `data`，可以读取 `get_extension_statuses()` 和 `get_available_provider_count()`，或用 `on_branch_change(callback)` 订阅分支变化。订阅返回一个取消函数。调用 `ui.set_header()` 或 `ui.set_footer()` 会恢复系统显示。组件被替换、重载或退出时，如果有 `dispose()` 就会被调用。RPC 模式会跳过这两种工厂。
 
+扩展可以在编辑器快捷键处理之前接收终端输入。下面的扩展把 F5 映射为左方向键，输入 `/unmap-f5` 可以取消映射。
+
+```python
+def setup(api):
+    def remap(data):
+        if data == "\x1b[15~":
+            return {"data": "\x1b[D"}
+
+    unsubscribe = api.ui.on_terminal_input(remap)
+    api.register_command("unmap-f5", "取消 F5 映射", lambda _: unsubscribe())
+```
+
+监听器是同步函数，按登记顺序运行。返回 `None` 会继续传递输入，返回 `{"data": text}` 会把替换内容交给下一个监听器，返回 `{"consume": True}` 会结束这次事件。括号贴上作为一个带开始和结束标记的事件传入。主输入框、扩展对话框和 `/resume` 选择器共用本次终端的登记。
+
+在 `setup` 中登记的监听器会在成功执行 `/reload` 后重新创建。命令执行期间追加的监听器持续到取消、成功重载或关闭终端。如果监听器抛出异常或返回无效数据，终端会停用它，继续把当前输入交给其余监听器。RPC 和无界面模式也会返回可重复调用的取消函数。
+
 交互终端支持扩展补全。下面的扩展会在主输入框输入 `%` 时显示两个阶段，Tab 或 Enter 可选用当前项。其他输入会交给之前的提供器，包括内置的 `/命令` 和 `@文件` 补全。
 
 ```python

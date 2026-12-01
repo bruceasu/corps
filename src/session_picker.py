@@ -3,7 +3,7 @@
 import sys
 
 
-def choose_session(paths):
+def choose_session(paths, prepare_prompt=None):
     names = [path.stem for path in paths]
     if not names:
         print("No saved sessions.", file=sys.stderr)
@@ -20,7 +20,10 @@ def choose_session(paths):
         except (EOFError, KeyboardInterrupt):
             return None
         return name if name in names else None
-    return pick_from_names(names, PromptSession())
+    prompt = PromptSession()
+    if prepare_prompt is not None:
+        prepare_prompt(prompt)
+    return pick_from_names(names, prompt)
 
 
 def pick_from_names(names, prompt):

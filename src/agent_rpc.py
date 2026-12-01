@@ -79,7 +79,8 @@ class RpcDialogs:
         if fields["method"] == "getToolsExpanded":
             return False
         if fields["method"] in ("setToolsExpanded", "setWorkingMessage", "setWorkingVisible", "setWorkingIndicator",
-                                "setHeader", "setFooter", "addAutocompleteProvider", "setHiddenThinkingLabel"):
+                                "setHeader", "setFooter", "addAutocompleteProvider", "setHiddenThinkingLabel",
+                                "onTerminalInput"):
             return None
         if fields["method"] == "getEditorText":
             return ""

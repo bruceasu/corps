@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from inspect import iscoroutine
 from math import isfinite
 from themes import builtin_theme
 
@@ -19,18 +20,90 @@ def use_extension_ui(display):
         _display.reset(token)
 
 
+class _InputSubscription:
+    def __init__(self, handler):
+        self._handler = handler
+
+    @property
+    def callback(self):
+        if isinstance(self._handler, _InputSubscription):
+            return self._handler.callback
+        return self._handler
+
+    def remove(self):
+        self._handler = None
+
+
+class TerminalInputListeners:
+    def __init__(self, declarations=None):
+        self._entries = []
+        if declarations is not None:
+            self._entries = [_InputSubscription(entry) for entry in declarations._entries if entry.callback is not None]
+        self._dispatching = 0
+
+    def __bool__(self):
+        return any(entry.callback is not None for entry in self._entries)
+
+    def add(self, handler):
+        if not self._dispatching:
+            self._entries[:] = [entry for entry in self._entries if entry.callback is not None]
+        for entry in self._entries:
+            if entry.callback is handler:
+                return entry.remove
+        entry = _InputSubscription(handler)
+        self._entries.append(entry)
+        return entry.remove
+
+    def dispatch(self, data):
+        self._dispatching += 1
+        try:
+            for entry in self._entries:
+                handler = entry.callback
+                if handler is None:
+                    continue
+                try:
+                    result = handler(data)
+                    if result is None:
+                        continue
+                    if iscoroutine(result):
+                        result.close()
+                        raise ValueError("Terminal input listeners must return synchronously")
+                    if not isinstance(result, dict) or not isinstance(result.get("consume", False), bool):
+                        raise ValueError("Expected None or a dict with optional consume and data fields")
+                    if result.get("consume"):
+                        return ""
+                    if "data" in result:
+                        if not isinstance(result["data"], str):
+                            raise ValueError("Replacement terminal input must be text")
+                        data = result["data"]
+                except Exception as error:
+                    entry.remove()
+                    print(f"Terminal input listener disabled: {error}", flush=True)
+            return data
+        finally:
+            self._dispatching -= 1
+
+    def clear(self):
+        for entry in self._entries:
+            entry.remove()
+        self._entries.clear()
+
+
 class ExtensionUI:
     def __init__(self, configured_theme=None):
         self._configured_theme = configured_theme
         self._setup_factories = None
+        self._setup_inputs = None
 
     @contextmanager
-    def collecting_autocomplete(self, factories):
+    def collecting_terminal_setup(self, factories, inputs):
         self._setup_factories = factories
+        self._setup_inputs = inputs
         try:
             yield
         finally:
             self._setup_factories = None
+            self._setup_inputs = None
 
     @property
     def available(self):
@@ -145,6 +218,14 @@ class ExtensionUI:
             self._setup_factories.append(factory)
         else:
             self._request("addAutocompleteProvider", {"factory": factory})
+
+    def on_terminal_input(self, handler):
+        if not callable(handler):
+            raise ValueError("Terminal input requires a callable handler")
+        if self._setup_inputs is not None:
+            return self._setup_inputs.add(handler)
+        remove = self._request("onTerminalInput", {"handler": handler})
+        return remove if callable(remove) else lambda: None
 
     def get_editor_text(self) -> str:
         value = self._request("getEditorText", {})

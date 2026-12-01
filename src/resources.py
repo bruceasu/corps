@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from uuid import uuid4
 
-from extension_ui import ExtensionUI
+from extension_ui import ExtensionUI, TerminalInputListeners
 from _runtime.file_lock import file_lock
 from resource_packages import PackageStore
 from themes import builtin_theme, parse_theme
@@ -132,6 +132,7 @@ class Resources:
 
         self.ui = ExtensionUI(self.configured_theme)
         self.autocomplete_factories = []
+        self.terminal_input_listeners = TerminalInputListeners()
         if self.load_extensions:
             files = {path.resolve(): layer for layer in layers if layer.name != ".pi"
                      for path in sorted((layer / "extensions").glob("*.py"))}
@@ -260,7 +261,7 @@ class Resources:
         spec = importlib.util.spec_from_file_location("corps_extension_" + uuid4().hex, path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        with self.ui.collecting_autocomplete(self.autocomplete_factories):
+        with self.ui.collecting_terminal_setup(self.autocomplete_factories, self.terminal_input_listeners):
             module.setup(self)
 
     def on(self, event, handler):

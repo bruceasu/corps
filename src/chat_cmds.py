@@ -571,7 +571,7 @@ class ChatCliCommandsMixin:
 
     def _cmd_resume(self, args: str) -> bool:
         from session_picker import choose_session
-        name = args.strip() or choose_session(self.session_manager.list_sessions())
+        name = args.strip() or choose_session(self.session_manager.list_sessions(), self._attach_picker_input)
         if name:
             self._cmd_load(name)
         return False

@@ -858,6 +858,76 @@ console.log(JSON.stringify(trace));
         snapshot()
         self.assertEqual(trace, json.loads(pi.stdout))
 
+    def test_terminal_input_listener_chain_matches_pi(self):
+        from extension_ui import TerminalInputListeners
+
+        upstream = Path(os.environ["CORPS_PI_CHECKOUT"]) / "packages/coding-agent"
+        inputs = ["a", "\x1b[A", "!", "-", "?", "+", "中", "\x1b[200~x\ny\x1b[201~", "#"]
+        chunks = ["a\x1b", "[A!-?", "+中\x1b[200~x", "\ny\x1b[201~#"]
+        script = r"""
+import {readFileSync} from "node:fs";
+import {InteractiveMode} from "./src/modes/interactive/interactive-mode.ts";
+import {StdinBuffer,TuiMainScreen} from "@earendil-works/pi-tui";
+const trace=[], tui=new TuiMainScreen({});
+tui.requestImmediateRender=tui.requestRender=()=>{};
+tui.setFocus({handleInput(data){trace.push(["editor",data]);}});
+const mode=Object.create(InteractiveMode.prototype);
+Object.assign(mode,{ui:tui,extensionTerminalInputSubscriptions:new Set()});
+const ui=mode.createExtensionUIContext();
+const third=d=>{trace.push(["third",d]);};
+function first(d){
+    trace.push(["first",d]);
+    if(d==="a") return {data:"A"};
+    if(d==="!") return {consume:true,data:"ignored"};
+    if(d==="-") return {data:""};
+    if(d==="+"){unsub();ui.onTerminalInput(third);}
+}
+function second(d){
+    trace.push(["second",d]);
+    if(d==="") return {data:"restored"};
+    if(d==="?") return {data:""};
+}
+ui.onTerminalInput(first);
+const unsub=ui.onTerminalInput(second);
+ui.onTerminalInput(second);
+const input=new StdinBuffer();
+input.on("data", d=>tui.handleTerminalInput(d));
+input.on("paste", d=>tui.handleTerminalInput("\x1b[200~"+d+"\x1b[201~"));
+for(const chunk of JSON.parse(readFileSync(0,"utf8"))) input.process(chunk);
+input.destroy();
+unsub();mode.clearExtensionTerminalInputListeners();tui.handleTerminalInput("z");
+console.log(JSON.stringify(trace));
+"""
+        with tempfile.TemporaryDirectory() as root:
+            env = {**os.environ, "PI_CODING_AGENT_DIR": root, "PI_OFFLINE": "1", "HOME": root, "USERPROFILE": root}
+            pi = subprocess.run([shutil.which("node"), "--import", (upstream / "src/experimental/source-resolver.ts").as_uri(),
+                                 "--input-type=module", "-e", script], cwd=upstream, env=env,
+                                input=json.dumps(chunks).encode(), capture_output=True, timeout=20)
+        self.assertEqual(pi.returncode, 0, pi.stderr.decode(errors="replace"))
+        listeners, trace = TerminalInputListeners(), []
+        def third(data):
+            trace.append(["third", data])
+        def first(data):
+            trace.append(["first", data])
+            if data == "+":
+                unsub()
+                listeners.add(third)
+            return {"a": {"data": "A"}, "!": {"consume": True, "data": "ignored"}, "-": {"data": ""}}.get(data)
+        def second(data):
+            trace.append(["second", data])
+            return {"": {"data": "restored"}, "?": {"data": ""}}.get(data)
+        listeners.add(first)
+        unsub = listeners.add(second)
+        listeners.add(second)
+        for data in inputs:
+            result = listeners.dispatch(data)
+            if result:
+                trace.append(["editor", result])
+        unsub()
+        listeners.clear()
+        trace.append(["editor", listeners.dispatch("z")])
+        self.assertEqual(trace, json.loads(pi.stdout))
+
     def test_extension_display_updates_need_no_reply(self):
         with ExitStack() as stack:
             root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -870,6 +940,7 @@ console.log(JSON.stringify(trace));
         const unsupportedFactory = () => { throw Error("RPC invoked a header/footer factory"); };
         ui.setHeader(unsupportedFactory); ui.setFooter(unsupportedFactory); ui.setHeader(); ui.setFooter();
         ui.addAutocompleteProvider(unsupportedFactory);
+        const unsubscribe = ui.onTerminalInput(unsupportedFactory); unsubscribe(); unsubscribe();
         ui.setHiddenThinkingLabel("Custom"); ui.setHiddenThinkingLabel(""); ui.setHiddenThinkingLabel();
         ui.setWidget("notes", undefined, {placement: "aboveEditor"});
         ui.setTitle("窗口"); ui.setEditorText("草稿\\r\\n\\tend"); ui.setEditorText("");
@@ -903,6 +974,9 @@ console.log(JSON.stringify(trace));
         ui.set_header(factory)
         ui.set_footer(factory)
         ui.add_autocomplete_provider(factory)
+        unsubscribe = ui.on_terminal_input(factory)
+        unsubscribe()
+        unsubscribe()
         ui.set_hidden_thinking_label("Custom")
         ui.set_hidden_thinking_label("")
         ui.set_hidden_thinking_label()

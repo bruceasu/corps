@@ -1,7 +1,7 @@
 # FD-161: corps 补齐 pi 的 OAuth、包生态与协议兼容
 
 **Status:** In Progress
-**Revision:** 20
+**Revision:** 21
 **Priority:** Medium
 **Evidence policy:** Markdown
 **Review policy:** Independent
@@ -19,6 +19,10 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 
 ## Verification
 
+- Revision 21 在 Windows 运行 `python -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli test_resource_packages`，104 项全部通过。11 个变更的 Python 文件通过内存编译。真实 Pi 和 corps RPC 进程均可重复取消监听，且没有发出额外协议消息。键盘管道覆盖未完整终端序列的超时处理。实体终端及 Linux、macOS 尚待实测。
+- Revision 21 使用 Pi 1.0.2 的 `StdinBuffer`、交互扩展上下文及终端输入分发，对照 Python 监听器和编辑器收到的事件次序。覆盖改写、消费、空串后再改写、重复登记、同一事件内取消与追加、括号贴上、中文和清理。
+- Windows 键盘管道覆盖改写方向键、Meta 输入、拆成两次到达的 CSI-u、Kitty 重复字符与释放事件、含换行的贴上，以及命令后同一批次里尚未处理的输入。主输入框、扩展对话框和会话选择器均通过正常入口验收。另验证失败重载保留旧登记，成功重载移除临时登记，旧取消函数不会影响新一代监听器。
+- 会话选择器测试发现 `TERM=dumb` 每次读取都创建临时的 prompt_toolkit Application。已将监听器接到实际接收输入的实例，选择器的扩展回调在主 UI 线程执行。没有 VT 字符序列的传统 Windows 鼠标事件与光标位置回报沿用 prompt_toolkit 的原生处理。
 - Revision 20 在 Windows 执行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli test_resource_packages`，101 项全部通过，八个变更的 Python 文件通过内存编译。真实 Pi 和 corps RPC 进程均跳过标签更新并继续处理后续消息。另核对中文宽字换行、ANSI 颜色、分页、重试时丢弃旧片段。实体终端、Linux 与 macOS 待实测。
 - Revision 20 对照 Pi 1.0.2 的交互扩展上下文及助手消息组件，比较九次画面变化。覆盖已完成与串流中的回复、连续片段、只含空白的片段、多行标签、空标签、恢复预设，以及展开时改名后再次收起。
 - Windows 键盘管道驱动真实终端循环。合成模型先请求工具，再返回思考片段与答复。核对当前分支的历史与串流同步改名、Ctrl+T 展开后草稿和游标保留、重载回到默认标签、切换分支和新建会话时隔离内容，并检查临时会话文件没有两段思考原文。该用例还覆盖批次中包含一个未知工具时，终端显示失败回执并继续接收下一次回复。
@@ -59,7 +63,8 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 
 ## 当前进度
 
-- 1.1、1.3 交互终端支持 `set_hidden_thinking_label(label)`。思考区可在模型输出期间展开和收起，按当前会话的可见分支显示。原文只保留在终端内存中，沿用现有会话文件和模型上下文格式。27 个公开扩展 UI 方法已有 23 个 Python 对应入口，下一步移植终端输入监听 `onTerminalInput`。
+- 1.1、1.3 交互终端支持 `on_terminal_input(handler)`，返回取消登记的函数。27 个公开扩展 UI 方法已有 24 个 Python 对应入口。下一步配对移植 `setEditorComponent` 和 `getEditorComponent`，之后是自定义交互组件 `custom`。
+- 1.1、1.3 交互终端支持 `set_hidden_thinking_label(label)`。思考区可在模型输出期间展开和收起，按当前会话的可见分支显示。原文只保留在终端内存中，沿用现有会话文件和模型上下文格式。
 - Python 终端通过 Ctrl+T 或 `/thinking` 整体展开纯文本。Pi 在每条回复内按 Markdown 排版以及鼠标单独展开一段的交互，留在终端工作项 1.3。
 - 1.1、1.3 扩展可通过 `add_autocomplete_provider(factory)` 给主输入框添加补全，接收 prompt_toolkit 的 `Document` 并返回 `Completion` 候选项。
 - 1.1、1.3 交互终端支持自定义页首和页尾。原有启动横幅保留在终端历史中，活动页首占用会话标题的位置。页尾按需读取可用供应商数量并监察 Git 分支，分支检查间隔约一秒。
