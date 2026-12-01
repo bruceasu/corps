@@ -149,6 +149,22 @@ def setup(api):
 
 在 `setup` 中登记的监听器会在成功执行 `/reload` 后重新创建。命令执行期间追加的监听器持续到取消、成功重载或关闭终端。如果监听器抛出异常或返回无效数据，终端会停用它，继续把当前输入交给其余监听器。RPC 和无界面模式也会返回可重复调用的取消函数。
 
+扩展可以替换主输入框。工厂接收 `(app, theme, default_editor)`，返回一个 prompt_toolkit 容器。容器需要恰好有一个可聚焦的窗口使用原有聊天缓冲区。直接嵌入 `default_editor` 可以沿用内置的搜索、提示和补全显示。
+
+```python
+from prompt_toolkit.layout import HSplit, FormattedTextControl, Window
+
+
+def setup(api):
+    def editor(app, theme, default_editor):
+        return HSplit([Window(FormattedTextControl("Release notes"), height=1), default_editor])
+
+    api.ui.set_editor_component(editor)
+    api.register_command("default-editor", "恢复默认编辑器", lambda _: api.ui.set_editor_component())
+```
+
+`ui.get_editor_component()` 返回当前安装的工厂，使用默认编辑器时返回 `None`。切换保留草稿和游标。替换、成功重载和退出时会调用组件可选的 `dispose()`。RPC 和无界面模式返回 `None`，跳过组件工厂。`TERM=dumb` 使用 prompt_toolkit 的纯文本提示。
+
 交互终端支持扩展补全。下面的扩展会在主输入框输入 `%` 时显示两个阶段，Tab 或 Enter 可选用当前项。其他输入会交给之前的提供器，包括内置的 `/命令` 和 `@文件` 补全。
 
 ```python

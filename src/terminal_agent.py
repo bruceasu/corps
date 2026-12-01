@@ -7,11 +7,16 @@ from threading import get_ident
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.application import run_in_terminal
+from prompt_toolkit.application.current import set_app
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition, is_done
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import ConditionalContainer, FormattedTextControl, HSplit, Window, to_container
+from prompt_toolkit.layout.containers import DynamicContainer
+from prompt_toolkit.layout.controls import BufferControl
+from prompt_toolkit.layout.layout import walk
 from prompt_toolkit.patch_stdout import patch_stdout
+from prompt_toolkit.search import stop_search
 from prompt_toolkit.styles import DynamicStyle, Style
 from prompt_toolkit.utils import is_dumb_terminal
 
@@ -144,7 +149,71 @@ class TerminalExtensionView:
         self.panels = {placement: HSplit([]) for placement in ("aboveEditor", "belowEditor")}
         self.title_set = False
         self.working = WorkingIndicator(self.invalidate)
+        self.default_editor = prompt.layout.current_window
+        self.editor_window = self.default_editor
+        self.editor_container = self.default_editor
+        self.editor_component = None
+        self.editor_factory = None
+        self.switching_editor = False
+        editor_slot = next(container for container in prompt.layout.walk()
+                           if isinstance(container, ConditionalContainer) and container.content is self.default_editor)
+        editor_slot.content = DynamicContainer(lambda: self.editor_container)
         self.attach(prompt)
+
+    def set_editor(self, factory):
+        if self.switching_editor:
+            raise RuntimeError("Cannot replace the editor while its factory or dispose method is running")
+        self.switching_editor = True
+        try:
+            self._replace_editor(factory)
+        finally:
+            self.switching_editor = False
+
+    def _replace_editor(self, factory):
+        layout = self.prompt.layout
+        component = None
+        container = window = self.default_editor
+        if factory is not None:
+            component = factory(self.prompt.app, self.theme, self.default_editor)
+            try:
+                container = to_container(component)
+                windows = [node for node in walk(container)
+                           if isinstance(node, Window) and isinstance(node.content, BufferControl)
+                           and node.content.buffer is self.prompt.default_buffer and node.content.is_focusable()]
+                if len(windows) != 1:
+                    raise ValueError("Custom editor must contain exactly one window using the chat buffer")
+                window = windows[0]
+            except Exception:
+                if component is not self.editor_component:
+                    self._dispose_editor(component)
+                raise
+
+        previous = self.editor_component
+        if (layout.search_target_buffer_control is self.editor_window.content
+                and window.content is not self.editor_window.content):
+            with set_app(self.prompt.app):
+                stop_search()
+        focused = layout.current_window is self.editor_window
+        self.editor_factory = factory
+        self.editor_component = component
+        self.editor_container = container
+        self.editor_window = window
+        layout.update_parents_relations()
+        if focused:
+            layout.focus(window)
+        if previous is not component:
+            self._dispose_editor(previous)
+        self.invalidate()
+
+    @staticmethod
+    def _dispose_editor(component):
+        dispose = getattr(component, "dispose", None)
+        if dispose:
+            try:
+                dispose()
+            except Exception as error:
+                asyncio.get_running_loop().call_exception_handler(
+                    {"message": "Failed to dispose extension editor", "exception": error})
 
     def attach(self, prompt):
         attach_terminal_input(prompt, self.input_listeners)
@@ -246,6 +315,7 @@ class TerminalExtensionView:
     def reset(self):
         self.input_listeners.clear()
         self.working.set_active(False)
+        self.set_editor(None)
         for name in list(self.bars):
             try:
                 self.set_bar(name, None)
@@ -395,13 +465,18 @@ async def run_terminal(cli):
             reading_chat = False
             autocomplete.cancel()
 
-    def install_autocomplete():
+    def install_extension_editor():
         if cli.resources:
             for factory in cli.resources.autocomplete_factories:
                 try:
                     autocomplete.add(factory)
                 except Exception as error:
                     print(f"Autocomplete: {error}", flush=True)
+            if cli.resources.editor_factory:
+                try:
+                    view.set_editor(cli.resources.editor_factory[0])
+                except Exception as error:
+                    print(f"Editor: {error}", flush=True)
 
     def update_display(fields):
         nonlocal resume_draft, reader_draft
@@ -414,6 +489,10 @@ async def run_terminal(cli):
             return view.thinking.set_label(fields.get("label"))
         if method == "addAutocompleteProvider":
             return autocomplete.add(fields["factory"])
+        if method == "setEditorComponent":
+            return view.set_editor(fields["factory"])
+        if method == "getEditorComponent":
+            return view.editor_factory
         if method in ("setHeader", "setFooter"):
             return view.set_bar("header" if method == "setHeader" else "footer", fields["factory"])
         if method == "getAllThemes":
@@ -527,7 +606,7 @@ async def run_terminal(cli):
         cli._terminal_thinking = view.thinking
         cli._attach_picker_input = attach_picker_input
         try:
-            install_autocomplete()
+            install_extension_editor()
             while True:
                 if reader is None:
                     if dialog is not None:
@@ -604,7 +683,7 @@ async def run_terminal(cli):
                                     view = TerminalExtensionView(prompt, cli, view.thinking)
                                     view.thinking.set_label(None)
                                     autocomplete = TerminalAutocomplete(prompt)
-                                    install_autocomplete()
+                                    install_extension_editor()
                             except Exception as error:
                                 print(f"Error: {error}")
                         else:

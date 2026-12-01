@@ -1,7 +1,7 @@
 # FD-161: corps 补齐 pi 的 OAuth、包生态与协议兼容
 
 **Status:** In Progress
-**Revision:** 21
+**Revision:** 22
 **Priority:** Medium
 **Evidence policy:** Markdown
 **Review policy:** Independent
@@ -19,6 +19,8 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 
 ## Verification
 
+- Revision 22 对照 Pi 1.0.2 的交互编辑器切换和 RPC 实现。Windows 键盘管道验证了在原游标位置继续写入、恢复默认编辑器、提交、拒绝无效组件，以及重载和退出时释放组件。RPC 请求处理器验证不调用工厂、不发送消息，读取返回空值。
+- Revision 22 运行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli test_resource_packages`。78 项通过，28 项因本次没有配置 Pi 临时副本而跳过。6 个变更的 Python 文件通过内存编译。实体终端及 Linux、macOS 尚待实测。
 - Revision 21 在 Windows 运行 `python -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli test_resource_packages`，104 项全部通过。11 个变更的 Python 文件通过内存编译。真实 Pi 和 corps RPC 进程均可重复取消监听，且没有发出额外协议消息。键盘管道覆盖未完整终端序列的超时处理。实体终端及 Linux、macOS 尚待实测。
 - Revision 21 使用 Pi 1.0.2 的 `StdinBuffer`、交互扩展上下文及终端输入分发，对照 Python 监听器和编辑器收到的事件次序。覆盖改写、消费、空串后再改写、重复登记、同一事件内取消与追加、括号贴上、中文和清理。
 - Windows 键盘管道覆盖改写方向键、Meta 输入、拆成两次到达的 CSI-u、Kitty 重复字符与释放事件、含换行的贴上，以及命令后同一批次里尚未处理的输入。主输入框、扩展对话框和会话选择器均通过正常入口验收。另验证失败重载保留旧登记，成功重载移除临时登记，旧取消函数不会影响新一代监听器。
@@ -63,7 +65,7 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 
 ## 当前进度
 
-- 1.1、1.3 交互终端支持 `on_terminal_input(handler)`，返回取消登记的函数。27 个公开扩展 UI 方法已有 24 个 Python 对应入口。下一步配对移植 `setEditorComponent` 和 `getEditorComponent`，之后是自定义交互组件 `custom`。
+- 1.1、1.3 交互终端支持 `on_terminal_input(handler)` 及 `set_editor_component(factory)`、`get_editor_component()`。Python 编辑器工厂使用 prompt_toolkit 容器和既有聊天缓冲区。27 个公开扩展 UI 方法已有 26 个 Python 对应入口，剩余自定义交互组件 `custom`。
 - 1.1、1.3 交互终端支持 `set_hidden_thinking_label(label)`。思考区可在模型输出期间展开和收起，按当前会话的可见分支显示。原文只保留在终端内存中，沿用现有会话文件和模型上下文格式。
 - Python 终端通过 Ctrl+T 或 `/thinking` 整体展开纯文本。Pi 在每条回复内按 Markdown 排版以及鼠标单独展开一段的交互，留在终端工作项 1.3。
 - 1.1、1.3 扩展可通过 `add_autocomplete_provider(factory)` 给主输入框添加补全，接收 prompt_toolkit 的 `Document` 并返回 `Completion` 候选项。

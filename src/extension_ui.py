@@ -94,16 +94,19 @@ class ExtensionUI:
         self._configured_theme = configured_theme
         self._setup_factories = None
         self._setup_inputs = None
+        self._setup_editor = None
 
     @contextmanager
-    def collecting_terminal_setup(self, factories, inputs):
+    def collecting_terminal_setup(self, factories, inputs, editor):
         self._setup_factories = factories
         self._setup_inputs = inputs
+        self._setup_editor = editor
         try:
             yield
         finally:
             self._setup_factories = None
             self._setup_inputs = None
+            self._setup_editor = None
 
     @property
     def available(self):
@@ -210,6 +213,17 @@ class ExtensionUI:
 
     def set_editor_text(self, text: str):
         self._request("set_editor_text", {"text": text})
+
+    def set_editor_component(self, factory=None):
+        if factory is not None and not callable(factory):
+            raise ValueError("Editor requires a component factory")
+        if self._setup_editor is not None:
+            self._setup_editor[:] = [factory]
+        else:
+            self._request("setEditorComponent", {"factory": factory})
+
+    def get_editor_component(self):
+        return self._request("getEditorComponent", {})
 
     def add_autocomplete_provider(self, factory):
         if not callable(factory):

@@ -940,6 +940,9 @@ console.log(JSON.stringify(trace));
         const unsupportedFactory = () => { throw Error("RPC invoked a header/footer factory"); };
         ui.setHeader(unsupportedFactory); ui.setFooter(unsupportedFactory); ui.setHeader(); ui.setFooter();
         ui.addAutocompleteProvider(unsupportedFactory);
+        ui.setEditorComponent(unsupportedFactory);
+        if (ui.getEditorComponent() !== undefined) throw Error("RPC exposed an editor factory");
+        ui.setEditorComponent();
         const unsubscribe = ui.onTerminalInput(unsupportedFactory); unsubscribe(); unsubscribe();
         ui.setHiddenThinkingLabel("Custom"); ui.setHiddenThinkingLabel(""); ui.setHiddenThinkingLabel();
         ui.setWidget("notes", undefined, {placement: "aboveEditor"});
@@ -974,6 +977,9 @@ console.log(JSON.stringify(trace));
         ui.set_header(factory)
         ui.set_footer(factory)
         ui.add_autocomplete_provider(factory)
+        ui.set_editor_component(factory)
+        assert ui.get_editor_component() is None
+        ui.set_editor_component()
         unsubscribe = ui.on_terminal_input(factory)
         unsubscribe()
         unsubscribe()

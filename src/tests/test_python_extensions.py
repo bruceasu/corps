@@ -434,6 +434,123 @@ class PythonExtensionTest(unittest.TestCase):
         self.assertIsNone(ui.get_theme("dark"))
         self.assertEqual(ui.set_theme("dark"), {"success": False, "error": "UI not available"})
 
+    def test_rpc_passes_over_custom_editor_factory(self):
+        from agent_rpc import RpcDialogs
+        from extension_ui import use_extension_ui
+
+        send = Mock()
+        rpc = RpcDialogs(send)
+        turn = TurnControl()
+        factory = Mock(side_effect=AssertionError("RPC invoked the editor factory"))
+        ui = self.resources.ui
+        with use_extension_ui(lambda fields: rpc.request(fields, turn)):
+            ui.set_editor_component(factory)
+            self.assertIsNone(ui.get_editor_component())
+            ui.set_editor_component()
+        factory.assert_not_called()
+        send.assert_not_called()
+
+    def test_custom_editor_switch_keeps_live_draft_and_submit(self):
+        from contextvars import copy_context
+        from types import SimpleNamespace
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.layout import BufferControl, HSplit, Window
+        from prompt_toolkit.output import DummyOutput
+        from chat import ChatCli
+        from terminal_agent import run_terminal
+
+        contexts, installed, disposed, prompts, turns = [], [], [], [], []
+
+        class Editor(HSplit):
+            def __init__(self, window):
+                super().__init__([window])
+                self.window = window
+
+            def dispose(self):
+                disposed.append(self)
+
+        def factory(app, theme, default):
+            editor = Editor(default)
+            installed.append(editor)
+            return editor
+
+        def alternate(app, theme, default):
+            return Editor(Window(BufferControl(buffer=default.content.buffer)))
+
+        def setup(api):
+            api.ui.set_editor_component(factory)
+            api.register_command("editor-context", "Capture UI context", lambda _: contexts.append(copy_context()))
+
+        extension = self.root / "editor.py"
+        extension.write_text("from fixture_editor import setup\n", encoding="utf-8")
+        self.resources.extra_extensions = (extension,)
+        with patch.dict(sys.modules, {"fixture_editor": SimpleNamespace(setup=setup)}):
+            self.resources.reload()
+            cli = ChatCli("openai", "fixture", self.root / "knowledge", session_manager=self.agent.session_manager)
+            cli.use_resources(self.resources)
+            cli.history = None
+            cli._complete_turn = lambda text, *_: turns.append(text)
+            original = cli._prompt_session
+
+            def prompt_session(pastes):
+                prompt = original(pastes)
+                prompts.append(prompt)
+                return prompt
+
+            cli._prompt_session = prompt_session
+            ui = self.resources.ui
+            self.assertIsNone(ui.get_editor_component())
+
+            async def until(predicate):
+                async def wait():
+                    while not predicate():
+                        await asyncio.sleep(0.01)
+                await asyncio.wait_for(wait(), 4)
+
+            async def exercise(pipe):
+                run = asyncio.create_task(run_terminal(cli))
+                try:
+                    await until(lambda: installed and prompts[0].app.is_running)
+                    self.assertIn(installed[0], list(prompts[0].layout.walk()))
+                    pipe.send_text("/editor-context\rabc\x1b[D")
+                    await until(lambda: contexts and prompts[0].default_buffer.cursor_position == 2)
+
+                    async def call(fn, *args):
+                        return await asyncio.to_thread(contexts[0].copy().run, fn, *args)
+
+                    self.assertIs(await call(ui.get_editor_component), factory)
+                    await call(ui.set_editor_component, alternate)
+                    self.assertIs(await call(ui.get_editor_component), alternate)
+                    self.assertEqual(disposed, installed)
+                    with self.assertRaisesRegex(ValueError, "chat buffer"):
+                        await call(ui.set_editor_component, lambda *_: Window())
+                    self.assertIs(await call(ui.get_editor_component), alternate)
+                    pipe.send_text("X")
+                    await until(lambda: prompts[0].default_buffer.text == "abXc")
+                    first_alt = prompts[0].layout.current_window
+                    await call(ui.set_editor_component)
+                    self.assertIsNone(await call(ui.get_editor_component))
+                    self.assertIs(prompts[0].layout.current_window, installed[0].window)
+                    self.assertNotIn(first_alt, list(prompts[0].layout.walk()))
+                    pipe.send_text("Y\r")
+                    await until(lambda: turns == ["abXYc"] and prompts[0].app.is_running)
+                    await call(ui.set_editor_component, factory)
+                    pipe.send_text("/reload\r")
+                    await until(lambda: len(installed) == 3 and len(prompts) == 2 and prompts[1].app.is_running)
+                    self.assertIn(installed[1], disposed)
+                    self.assertIs(await call(ui.get_editor_component), factory)
+                    pipe.send_text("/exit\r")
+                    await asyncio.wait_for(run, 4)
+                    self.assertIn(installed[2], disposed)
+                finally:
+                    run.cancel()
+                    await asyncio.gather(run, return_exceptions=True)
+
+            with patch.dict(os.environ, {"TERM": "xterm"}), create_pipe_input() as pipe, \
+                    create_app_session(input=pipe, output=DummyOutput()):
+                asyncio.run(exercise(pipe))
+
     def test_terminal_input_faults_and_unsubscribe_stay_local(self):
         from extension_ui import TerminalInputListeners
 
