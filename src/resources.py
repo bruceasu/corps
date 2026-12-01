@@ -131,6 +131,7 @@ class Resources:
         self.instructions = "\n\n".join(instructions)
 
         self.ui = ExtensionUI(self.configured_theme)
+        self.autocomplete_factories = []
         if self.load_extensions:
             files = {path.resolve(): layer for layer in layers if layer.name != ".pi"
                      for path in sorted((layer / "extensions").glob("*.py"))}
@@ -259,7 +260,8 @@ class Resources:
         spec = importlib.util.spec_from_file_location("corps_extension_" + uuid4().hex, path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        module.setup(self)
+        with self.ui.collecting_autocomplete(self.autocomplete_factories):
+            module.setup(self)
 
     def on(self, event, handler):
         self.listeners.setdefault(event, []).append(handler)

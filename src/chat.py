@@ -429,8 +429,10 @@ class ChatCli(ChatCliCommandsMixin):
             buffer = event.app.current_buffer
             
             if buffer.complete_state and buffer.complete_state.current_completion is not None:
-                buffer.apply_completion(buffer.complete_state.current_completion)
-                return
+                submit = getattr(buffer.complete_state, "submit_on_accept", False)
+                applied = buffer.apply_completion(buffer.complete_state.current_completion)
+                if not (submit and applied):
+                    return
 
             buffer.validate_and_handle()
 

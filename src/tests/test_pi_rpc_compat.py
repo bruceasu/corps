@@ -700,6 +700,90 @@ mode.footerDataProvider.dispose(); console.log(JSON.stringify(trace));
                 asyncio.run(exercise())
             self.assertEqual(trace, json.loads(pi.stdout))
 
+    def test_interactive_autocomplete_stack_and_token_boundaries_match_pi(self):
+        import asyncio
+        from types import SimpleNamespace
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.completion import Completion, WordCompleter
+        from prompt_toolkit.document import Document
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.key_binding import KeyBindings
+        from prompt_toolkit.output import DummyOutput
+        from terminal_autocomplete import TerminalAutocomplete
+
+        upstream = Path(os.environ["CORPS_PI_CHECKOUT"]) / "packages/coding-agent"
+        tokens = ["$", "in$word", "回覆，($事", "回覆・%事", "use [%", "@\"a b", "#1", "%name x", "x/y"]
+        script = """
+import {InteractiveMode} from "./src/modes/interactive/interactive-mode.ts";
+import {Editor} from "@earendil-works/pi-tui";
+import {readFileSync} from "node:fs";
+const trace = [], mode = Object.create(InteractiveMode.prototype), editor = Object.create(Editor.prototype);
+mode.editor = mode.defaultEditor = {setAutocompleteProvider(p) {editor.setAutocompleteTriggerCharacters(p.triggerCharacters ?? []);}};
+mode.autocompleteProviderWrappers = [];
+mode.createBaseAutocompleteProvider = () => ({
+    async getSuggestions() {return {prefix:"", items:[{value:"ok",label:"ok"}]};},
+    applyCompletion(lines,row,col,item) {const text=lines[row]; return [text.slice(0,col)+item.value+text.slice(col),col+item.value.length];},
+    shouldTriggerFileCompletion() {return true;}
+});
+const ui = mode.createExtensionUIContext();
+for (const symbol of ["$","%"]) ui.addAutocompleteProvider(current => {
+    trace.push(["build",symbol]);
+    return {triggerCharacters:[symbol,symbol,"/"," "],
+        shouldTriggerFileCompletion(...a){trace.push(["allow",symbol]); return current.shouldTriggerFileCompletion(...a);},
+        async getSuggestions(...a){trace.push(["get",symbol,a[3].force]); return current.getSuggestions(...a);},
+        applyCompletion(...a){trace.push(["apply",symbol]); return current.applyCompletion(...a);}
+    };
+});
+const p=mode.autocompleteProvider, doc=[["tail"],0,0];
+p.shouldTriggerFileCompletion(...doc);
+const result=await p.getSuggestions(...doc,{force:true,signal:new AbortController().signal});
+trace.push(p.applyCompletion(...doc,result.items[0],result.prefix));
+trace.push(JSON.parse(readFileSync(0,"utf8")).map(t => editor.autocompleteTriggerPattern.test(t)));
+console.log(JSON.stringify(trace));
+"""
+        with tempfile.TemporaryDirectory() as root:
+            env = {**os.environ, "PI_CODING_AGENT_DIR": root, "PI_OFFLINE": "1", "HOME": root, "USERPROFILE": root}
+            pi = subprocess.run([shutil.which("node"), "--import", (upstream / "src/experimental/source-resolver.ts").as_uri(),
+                                 "--input-type=module", "-e", script], cwd=upstream, env=env,
+                                input=json.dumps(tokens).encode(), capture_output=True, timeout=20)
+        self.assertEqual(pi.returncode, 0, pi.stderr.decode(errors="replace"))
+        trace = []
+        def wrapper(symbol):
+            def build(current):
+                trace.append(["build", symbol])
+                def allow(doc):
+                    trace.append(["allow", symbol])
+                    return current.should_trigger_file_completion(doc)
+                async def suggest(doc, *, force, signal):
+                    trace.append(["get", symbol, force])
+                    return await current.get_suggestions(doc, force=force, signal=signal)
+                def apply(doc, item):
+                    trace.append(["apply", symbol])
+                    return current.apply_completion(doc, item)
+                return SimpleNamespace(trigger_characters=[symbol, symbol, "/", " "], should_trigger_file_completion=allow,
+                                       get_suggestions=suggest, apply_completion=apply)
+            return build
+        async def exercise():
+            prompt = PromptSession(completer=WordCompleter(["ok"]), key_bindings=KeyBindings())
+            controller = TerminalAutocomplete(prompt)
+            controller.add(wrapper("$"))
+            controller.add(wrapper("%"))
+            provider = controller.provider
+            doc = Document("tail", 0)
+            self.assertTrue(provider.should_trigger_file_completion(doc))
+            items = await provider.get_suggestions(doc, force=True, signal=asyncio.Event())
+            self.assertIsInstance(items[0], Completion)
+            updated = provider.apply_completion(doc, items[0])
+            trace.append([updated.text, updated.cursor_position])
+            trace.append([bool(controller.trigger.search(t)) for t in tokens])
+            self.assertEqual(trace, json.loads(pi.stdout))
+            with self.assertRaisesRegex(ValueError, "get_suggestions"):
+                controller.add(lambda _: object())
+            self.assertIs(controller.provider, provider)
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+            asyncio.run(exercise())
+
     def test_extension_display_updates_need_no_reply(self):
         with ExitStack() as stack:
             root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -711,6 +795,7 @@ mode.footerDataProvider.dispose(); console.log(JSON.stringify(trace));
         ui.setWidget("notes", () => { throw Error("RPC invoked a widget factory"); });
         const unsupportedFactory = () => { throw Error("RPC invoked a header/footer factory"); };
         ui.setHeader(unsupportedFactory); ui.setFooter(unsupportedFactory); ui.setHeader(); ui.setFooter();
+        ui.addAutocompleteProvider(unsupportedFactory);
         ui.setWidget("notes", undefined, {placement: "aboveEditor"});
         ui.setTitle("窗口"); ui.setEditorText("草稿\\r\\n\\tend"); ui.setEditorText("");
         ui.pasteToEditor("raw\\r\\n\\ttext");
@@ -742,6 +827,7 @@ mode.footerDataProvider.dispose(); console.log(JSON.stringify(trace));
         ui.set_widget("notes", factory)
         ui.set_header(factory)
         ui.set_footer(factory)
+        ui.add_autocomplete_provider(factory)
         ui.set_header()
         ui.set_footer()
         ui.set_widget("notes", None, placement="aboveEditor")

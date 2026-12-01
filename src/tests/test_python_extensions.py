@@ -877,6 +877,153 @@ class PythonExtensionTest(unittest.TestCase):
                 create_app_session(input=pipe, output=Output()):
             asyncio.run(exercise(pipe))
 
+    def test_autocomplete_setup_runtime_keyboard_cancellation_and_reload(self):
+        from types import SimpleNamespace
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.completion import Completion
+        from prompt_toolkit.document import Document
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from chat import ChatCli
+        from terminal_agent import run_terminal
+
+        calls, delayed, built, prompts, turns = [], [], [], [], []
+        closing = []
+        def wrap(symbol):
+            def factory(current):
+                built.append(symbol)
+                async def suggest(doc, *, force, signal):
+                    before = doc.current_line_before_cursor
+                    calls.append((symbol, before, force))
+                    if before.endswith("$old") and symbol == "$":
+                        delayed.append(signal)
+                        try:
+                            await asyncio.Event().wait()
+                        except asyncio.CancelledError:
+                            return [Completion("STALE")]
+                    if before == "$closing" and symbol == "$":
+                        try:
+                            await signal.wait()
+                        finally:
+                            closing.append(signal.is_set())
+                        return []
+                    if before.endswith(symbol) or (force and symbol == "$" and before == "manual"):
+                        return [Completion(symbol + word, start_position=-1) for word in ("one", "two")]
+                    if force and before == "solo" and symbol == "$":
+                        return [Completion("only", start_position=-4)]
+                    if force and before == "manual1" and symbol == "$":
+                        return [Completion("narrowed", start_position=-7)]
+                    return await current.get_suggestions(doc, force=force, signal=signal)
+                def apply(doc, item):
+                    if item.text == "$two":
+                        return Document(doc.text_before_cursor[:-1] + "TWO\n" + doc.text_after_cursor,
+                                        len(doc.text_before_cursor) + 3)
+                    return current.apply_completion(doc, item)
+                return SimpleNamespace(trigger_characters=[symbol], get_suggestions=suggest, apply_completion=apply,
+                                       should_trigger_file_completion=lambda doc: doc.text != "veto")
+            return factory
+
+        extension = self.root / "suggest.py"
+        extension.write_text('from fixture_autocomplete import wrap\n'
+                             'def setup(api):\n'
+                             '    api.ui.add_autocomplete_provider(wrap("$"))\n'
+                             '    api.register_command("more", "More suggestions", lambda _: '
+                             'api.ui.add_autocomplete_provider(wrap("%")))\n', encoding="utf-8")
+        self.resources.extra_extensions = (extension,)
+        cli = ChatCli("openai", "fixture", self.root / "knowledge", session_manager=self.agent.session_manager)
+        cli.history = None
+        cli._complete_turn = lambda text, *_: turns.append(text)
+        original = cli._prompt_session
+        def session(pastes):
+            prompt = original(pastes)
+            prompts.append(prompt)
+            return prompt
+        cli._prompt_session = session
+
+        async def until(condition):
+            async def poll():
+                while not condition():
+                    await asyncio.sleep(0.005)
+            await asyncio.wait_for(poll(), 4)
+        async def exercise(pipe):
+            run = asyncio.create_task(run_terminal(cli))
+            try:
+                await until(lambda: prompts and prompts[0].app.is_running)
+                pipe.send_text("/more\r")
+                await until(lambda: built == ["$", "$", "%"] and prompts[0].app.is_running)
+                buffer = prompts[0].default_buffer
+                def items():
+                    return [item.text for item in buffer.complete_state.completions] if buffer.complete_state else []
+                pipe.send_text("x%")
+                await until(lambda: buffer.text == "x%")
+                self.assertFalse(any(before == "x%" for _, before, _ in calls))
+                buffer.document = Document("中文，($tail", len("中文，($"))
+                await until(lambda: items() == ["$one", "$two"])
+                self.assertEqual([symbol for symbol, before, _ in calls if before == "中文，($"], ["%", "$"])
+                pipe.send_text("\x1b[B\t")
+                await until(lambda: buffer.text == "中文，(TWO\ntail")
+                self.assertEqual(buffer.document.text_after_cursor, "tail")
+                self.assertEqual(turns, [])
+                buffer.document = Document("$old")
+                await until(lambda: delayed)
+                pipe.send_text(" %")
+                await until(lambda: items() == ["%one", "%two"])
+                self.assertTrue(delayed[0].is_set())
+                pipe.send_text("\r")
+                await until(lambda: buffer.text == "$old %one")
+                buffer.document = Document("manual")
+                pipe.send_text("\t")
+                await until(lambda: items() == ["$one", "$two"])
+                self.assertIn(("$", "manual", True), calls)
+                pipe.send_text("1")
+                await until(lambda: items() == ["narrowed"])
+                self.assertEqual(buffer.text, "manual1")
+                pipe.send_text("\t")
+                await until(lambda: buffer.text == "narrowed")
+                buffer.document = Document("veto")
+                pipe.send_text("\t")
+                await asyncio.sleep(0.06)
+                self.assertFalse(items())
+                self.assertFalse(any(before == "veto" for _, before, _ in calls))
+                buffer.document = Document("solo")
+                pipe.send_text("\t")
+                await until(lambda: buffer.text == "only")
+                buffer.document = Document("/mor")
+                await until(lambda: "/more" in items())
+                with tempfile.TemporaryDirectory(dir=self.root) as directory:
+                    (Path(directory) / "check-file.txt").touch()
+                    buffer.document = Document("@" + Path(directory).as_posix() + "/chec")
+                    await until(lambda: "check-file.txt" in items())
+                    pipe.send_text("\t")
+                    await until(lambda: buffer.text.endswith("/check-file.txt"))
+                buffer.document = Document("/reload")
+                await until(lambda: "/reload" in items())
+                pipe.send_text("\r")
+                await until(lambda: len(prompts) == 2 and prompts[1].app.is_running)
+                self.assertEqual(built, ["$", "$", "%", "$"])
+                pipe.send_text("%")
+                await until(lambda: prompts[1].default_buffer.text == "%")
+                await asyncio.sleep(0.06)
+                self.assertIsNone(prompts[1].default_buffer.complete_state)
+                prompts[1].default_buffer.document = Document("")
+                pipe.send_text("$")
+                await until(lambda: prompts[1].default_buffer.complete_state)
+                pipe.send_text("closing")
+                await until(lambda: ("$", "$closing", False) in calls)
+                pipe.send_text("\x1bq")
+                await asyncio.wait_for(run, 4)
+                self.assertEqual(closing, [True])
+            finally:
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+        with patch.dict(sys.modules, {"fixture_autocomplete": SimpleNamespace(wrap=wrap)}), \
+                patch.dict(os.environ, {"TERM": "xterm"}), create_pipe_input() as pipe, \
+                create_app_session(input=pipe, output=DummyOutput()):
+            self.resources.reload()
+            cli.use_resources(self.resources)
+            self.assertEqual(built, [])
+            asyncio.run(exercise(pipe))
+
     def test_footer_follows_worktree_head_and_releases_branch_listeners(self):
         from types import SimpleNamespace
         from terminal_footer import FooterData

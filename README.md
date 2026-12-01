@@ -129,6 +129,31 @@ ui.set_footer(branch_footer)
 
 页首工厂接收 `(app, theme)`。组件可用 `set_expanded(bool)` 跟随 Ctrl+O 的展开状态。页尾工厂还会收到 `data`，可以读取 `get_extension_statuses()` 和 `get_available_provider_count()`，或用 `on_branch_change(callback)` 订阅分支变化。订阅返回一个取消函数。调用 `ui.set_header()` 或 `ui.set_footer()` 会恢复系统显示。组件被替换、重载或退出时，如果有 `dispose()` 就会被调用。RPC 模式会跳过这两种工厂。
 
+交互终端支持扩展补全。下面的扩展会在主输入框输入 `%` 时显示两个阶段，Tab 或 Enter 可选用当前项。其他输入会交给之前的提供器，包括内置的 `/命令` 和 `@文件` 补全。
+
+```python
+from prompt_toolkit.completion import Completion
+
+class Stages:
+    trigger_characters = ["%"]
+
+    def __init__(self, current):
+        self.current = current
+        self.apply_completion = current.apply_completion
+
+    def get_suggestions(self, document, *, force, signal):
+        word = document.get_word_before_cursor(WORD=True)
+        if word.startswith("%"):
+            return [Completion(stage, start_position=-len(word))
+                    for stage in ("%review", "%release") if stage.startswith(word)]
+        return self.current.get_suggestions(document, force=force, signal=signal)
+
+def setup(api):
+    api.ui.add_autocomplete_provider(Stages)
+```
+
+工厂按登记顺序包装，最后登记的提供器最先收到输入。建议可以同步返回，也可以异步返回。`signal` 是 `asyncio.Event`，输入变化或关闭提示时会发出取消信号。主动按 Tab 时，提供器可通过 `should_trigger_file_completion(document)` 决定是否进行强制补全。`apply_completion(document, item)` 可返回新的 `Document`，指定整份草稿和游标位置。成功执行 `/reload` 后会重新读取扩展在 `setup` 中的登记，命令运行期间追加的提供器只在本次加载期间生效。RPC 和无界面模式会跳过工厂。
+
 RPC 的 `get_commands` 返回扩展命令、提示模板和 Skills，以及从文件加载的命令来源。将 `/名称 参数` 作为 `prompt` 的 `message` 即可使用。移植进度见 [FD-161](docs/features/FD-161/FD-161_CORPS_PI_OAUTH.md)。
 
 ### 本地扩展包

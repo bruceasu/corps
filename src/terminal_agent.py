@@ -17,6 +17,7 @@ from prompt_toolkit.utils import is_dumb_terminal
 
 from _runtime.turn_control import TurnControl
 from extension_ui import DIALOG_METHODS, use_extension_ui
+from terminal_autocomplete import TerminalAutocomplete
 from terminal_draft import DraftPastes, normalize_text
 from terminal_footer import FooterData
 from terminal_indicator import WorkingIndicator
@@ -358,6 +359,7 @@ async def run_terminal(cli):
     pastes = DraftPastes()
     prompt = cli._prompt_session(pastes)
     view = TerminalExtensionView(prompt, cli)
+    autocomplete = TerminalAutocomplete(prompt)
     loop = asyncio.get_running_loop()
     loop_thread = get_ident()
     reader = None
@@ -373,17 +375,31 @@ async def run_terminal(cli):
     async def read_chat():
         nonlocal reading_chat
         reading_chat = True
+        def on_ready():
+            # Signal providers before PromptSession waits for their background tasks to exit.
+            prompt.app.future.add_done_callback(lambda _: autocomplete.cancel())
         try:
             return await prompt.prompt_async(lambda: "" if view.header.children else cli._build_prompt_label(),
-                                             default=reader_draft)
+                                             default=reader_draft, pre_run=on_ready)
         finally:
             reading_chat = False
+            autocomplete.cancel()
+
+    def install_autocomplete():
+        if cli.resources:
+            for factory in cli.resources.autocomplete_factories:
+                try:
+                    autocomplete.add(factory)
+                except Exception as error:
+                    print(f"Autocomplete: {error}", flush=True)
 
     def update_display(fields):
         nonlocal resume_draft, reader_draft
         if closing or (control is not None and control.stop.is_set()):
             return
         method = fields["method"]
+        if method == "addAutocompleteProvider":
+            return autocomplete.add(fields["factory"])
         if method in ("setHeader", "setFooter"):
             return view.set_bar("header" if method == "setHeader" else "footer", fields["factory"])
         if method == "getAllThemes":
@@ -488,6 +504,7 @@ async def run_terminal(cli):
         cli._refresh_tool_history = lambda: view.invalidate()
         cli._on_tools_expanded = lambda expanded: view.header_expanded(expanded)
         try:
+            install_autocomplete()
             while True:
                 if reader is None:
                     if dialog is not None:
@@ -557,6 +574,8 @@ async def run_terminal(cli):
                                     view.reset()
                                     prompt = cli._prompt_session(pastes)
                                     view = TerminalExtensionView(prompt, cli)
+                                    autocomplete = TerminalAutocomplete(prompt)
+                                    install_autocomplete()
                             except Exception as error:
                                 print(f"Error: {error}")
                         else:

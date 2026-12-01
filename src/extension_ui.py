@@ -22,6 +22,15 @@ def use_extension_ui(display):
 class ExtensionUI:
     def __init__(self, configured_theme=None):
         self._configured_theme = configured_theme
+        self._setup_factories = None
+
+    @contextmanager
+    def collecting_autocomplete(self, factories):
+        self._setup_factories = factories
+        try:
+            yield
+        finally:
+            self._setup_factories = None
 
     @property
     def available(self):
@@ -123,6 +132,14 @@ class ExtensionUI:
 
     def set_editor_text(self, text: str):
         self._request("set_editor_text", {"text": text})
+
+    def add_autocomplete_provider(self, factory):
+        if not callable(factory):
+            raise ValueError("Autocomplete requires a provider factory")
+        if self._setup_factories is not None:
+            self._setup_factories.append(factory)
+        else:
+            self._request("addAutocompleteProvider", {"factory": factory})
 
     def get_editor_text(self) -> str:
         value = self._request("getEditorText", {})
