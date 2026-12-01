@@ -18,6 +18,7 @@ from prompt_toolkit.utils import is_dumb_terminal
 from _runtime.turn_control import TurnControl
 from extension_ui import DIALOG_METHODS, use_extension_ui
 from terminal_draft import DraftPastes, normalize_text
+from terminal_footer import FooterData
 from terminal_indicator import WorkingIndicator
 from terminal_tools import ToolOutputHistory
 
@@ -123,11 +124,16 @@ def _prompt_style(accent, muted):
 class TerminalExtensionView:
     def __init__(self, prompt, cli):
         self.prompt = prompt
+        self.cli = cli
         self.theme = cli.theme
         self.tool_history = ToolOutputHistory(cli)
         self.dialog_app = None
         self.statuses = {}
         self.widgets = {}
+        self.bars = {}
+        self.header = HSplit([])
+        self.footer = HSplit([])
+        self.footer_data = None
         self.panels = {placement: HSplit([]) for placement in ("aboveEditor", "belowEditor")}
         self.title_set = False
         self.working = WorkingIndicator(self.invalidate)
@@ -136,17 +142,67 @@ class TerminalExtensionView:
     def attach(self, prompt):
         prompt.style = DynamicStyle(lambda: _prompt_style(self.theme["accent"], self.theme.get("muted", self.theme["accent"])))
         above, below = self.panels["aboveEditor"], self.panels["belowEditor"]
-        status = Window(FormattedTextControl(lambda: " ".join(self.statuses[k] for k in sorted(self.statuses))),
+        def status_line():
+            return " ".join(" ".join(value.split()) for _, value in sorted(self.statuses.items()))
+        status = Window(FormattedTextControl(status_line),
                         height=1, style="class:bottom-toolbar")
         prompt.layout.container = HSplit([
+            ConditionalContainer(self.header, ~is_done & Condition(lambda: bool(self.header.children))),
             self.tool_history.attach(prompt),
             ConditionalContainer(Window(FormattedTextControl(self.working.render), height=1),
                                  ~is_done & Condition(lambda: self.working.shown)),
             ConditionalContainer(above, ~is_done & Condition(lambda: bool(above.children))),
             prompt.layout.container,
             ConditionalContainer(below, ~is_done & Condition(lambda: bool(below.children))),
-            ConditionalContainer(status, ~is_done & Condition(lambda: bool(self.statuses))),
+            ConditionalContainer(self.footer, ~is_done & Condition(lambda: bool(self.footer.children))),
+            ConditionalContainer(status, ~is_done & Condition(lambda: bool(self.statuses) and not self.footer.children)),
         ])
+
+    def header_expanded(self, expanded):
+        setter = getattr(self.bars.get("header"), "set_expanded", None)
+        if setter:
+            setter(expanded)
+
+    def set_bar(self, name, factory):
+        panel = self.header if name == "header" else self.footer
+        panel.children.clear()
+        previous = self.bars.pop(name, None)
+        old_data = self.footer_data if name == "footer" else None
+        if old_data:
+            self.footer_data = None
+        try:
+            dispose = getattr(previous, "dispose", None)
+            if dispose:
+                dispose()
+        finally:
+            if old_data:
+                old_data._close()
+            self.invalidate()
+        if factory is None or name in self.bars:
+            return
+        component = None
+        data = FooterData(self.cli, self.statuses, self.invalidate) if name == "footer" else None
+        try:
+            if data is not None:
+                component = factory(self.prompt.app, self.theme, data)
+            else:
+                component = factory(self.prompt.app, self.theme)
+                setter = getattr(component, "set_expanded", None)
+                if setter:
+                    setter(self.cli.tool_output_expanded)
+            if name not in self.bars:
+                panel.children.append(to_container(component))
+                self.bars[name] = component
+                if data is not None:
+                    self.footer_data = data
+        finally:
+            if component is None or self.bars.get(name) is not component:
+                if data is not None:
+                    data._close()
+                dispose = getattr(component, "dispose", None)
+                if dispose:
+                    dispose()
+        self.invalidate()
 
     def set_widget(self, fields, theme):
         key = fields["widgetKey"]
@@ -179,6 +235,12 @@ class TerminalExtensionView:
 
     def reset(self):
         self.working.set_active(False)
+        for name in list(self.bars):
+            try:
+                self.set_bar(name, None)
+            except Exception as error:
+                asyncio.get_running_loop().call_exception_handler(
+                    {"message": f"Failed to dispose extension {name}", "exception": error})
         for key in list(self.widgets):
             self.remove_widget(key)
         self.statuses.clear()
@@ -192,7 +254,7 @@ class TerminalExtensionView:
         if method == "setStatus":
             key = fields["statusKey"]
             if "statusText" in fields:
-                self.statuses[key] = " ".join(fields["statusText"].split())
+                self.statuses[key] = fields["statusText"]
             else:
                 self.statuses.pop(key, None)
         elif method == "setWidget":
@@ -312,7 +374,8 @@ async def run_terminal(cli):
         nonlocal reading_chat
         reading_chat = True
         try:
-            return await prompt.prompt_async(cli._build_prompt_label, default=reader_draft)
+            return await prompt.prompt_async(lambda: "" if view.header.children else cli._build_prompt_label(),
+                                             default=reader_draft)
         finally:
             reading_chat = False
 
@@ -321,6 +384,8 @@ async def run_terminal(cli):
         if closing or (control is not None and control.stop.is_set()):
             return
         method = fields["method"]
+        if method in ("setHeader", "setFooter"):
+            return view.set_bar("header" if method == "setHeader" else "footer", fields["factory"])
         if method == "getAllThemes":
             return cli.resources.all_themes() if cli.resources else []
         if method == "getCurrentTheme":
@@ -421,6 +486,7 @@ async def run_terminal(cli):
 
     with patch_stdout(), use_extension_ui(display):
         cli._refresh_tool_history = lambda: view.invalidate()
+        cli._on_tools_expanded = lambda expanded: view.header_expanded(expanded)
         try:
             while True:
                 if reader is None:
@@ -485,6 +551,8 @@ async def run_terminal(cli):
                                     await asyncio.to_thread(cli._handle_command, text)
                                 elif cli._handle_command(text):
                                     break
+                                if view.footer_data and name and name[0].lower() in ("login", "logout", "set"):
+                                    view.footer_data._model_settings_changed()
                                 if reload_resources:
                                     view.reset()
                                     prompt = cli._prompt_session(pastes)
@@ -521,6 +589,7 @@ async def run_terminal(cli):
             closing = True
             view.working.set_active(False)
             cli._refresh_tool_history = None
+            cli._on_tools_expanded = None
             if dialog is not None:
                 dialog.cancel()
             if reader is not None:

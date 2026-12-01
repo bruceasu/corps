@@ -1,7 +1,7 @@
 # FD-161: corps 补齐 pi 的 OAuth、包生态与协议兼容
 
 **Status:** In Progress
-**Revision:** 17
+**Revision:** 18
 **Priority:** Medium
 **Evidence policy:** Markdown
 **Review policy:** Independent
@@ -19,6 +19,9 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 
 ## Verification
 
+- Revision 18 在 Windows 执行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli test_resource_packages`，96 项全部通过。八个变更的 Python 文件通过内存编译。终端画面使用键盘管道验收，Linux/macOS 和实体终端仍待实测。
+- Revision 18 对照 Pi 1.0.2 的交互扩展上下文，核对页首工厂参数、安装时同步展开状态、切换展开、替换与释放顺序，以及页尾的原始状态文本和可用供应商数。两个真实 RPC 进程都跳过工厂且没有额外消息。Python 终端通过键盘输入管道验证对话框期间替换组件、返回后保持草稿与游标、Ctrl+O 同步页首、页尾工厂失败恢复默认，以及重载时释放组件。
+- 在 Windows 临时 Git 仓库分别使用 files 和 reftable 引用后端，验证普通仓库、链接工作树及 detached HEAD 的分支读取。隔离用例用原子替换的 HEAD 验证变化通知、取消订阅及释放页尾后停止监察。
 - Revision 17 的 Windows 六组回归共 94 项通过，六个变更的 Python 文件通过内存编译。
 - Revision 17 在隔离的 Pi 1.0.2 交互扩展上下文和 corps 的 Python 指示器上重放同一组 22 步操作，逐步对照渲染文字、动画间隔和计时器的启停。覆盖回合外预设、回合中换字与换画格、重复显示、隐藏后恢复、静态与空画格、还原默认和跨回合保留设置。两个真实 RPC 进程都忽略这三个方法，之后继续发送相同的通知并正常应答。
 - Windows 键盘输入管道验证了真正的动画换帧、自定义 ANSI 颜色、对话框内即时更新、草稿和游标保留、回合结束和中止后隐藏，以及 `/reload` 后恢复默认。实体终端的字形与 Linux/macOS 显示待实测。
@@ -50,7 +53,8 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 
 ## 当前进度
 
-- 1.1、1.3 扩展可通过 `set_working_message`、`set_working_visible` 和 `set_working_indicator` 配置当前会话的执行提示。27 个公开扩展 UI 方法中已有 19 个 Python 对应入口。下一步移植自定义页首和页尾。
+- 1.1、1.3 交互终端支持自定义页首和页尾。原有启动横幅保留在终端历史中，活动页首占用会话标题的位置。页尾按需读取可用供应商数量并监察 Git 分支，分支检查间隔约一秒。27 个公开扩展 UI 方法中已有 21 个 Python 对应入口，下一步移植扩展对自动补全提供器的包装。
+- 1.1、1.3 扩展可通过 `set_working_message`、`set_working_visible` 和 `set_working_indicator` 配置当前会话的执行提示。
 - 1.1、1.3 扩展可枚举、读取和切换主题。终端支持内置主题以及现有资源目录中的 Pi JSON 或 corps 双色主题。`system` 使用 Pi 在终端未报告颜色时的 ANSI 配色。跟随终端明暗切换、查询终端实际色盘、主题文件自动重载及跨平台实机显示仍待验证与补齐。
 - 1.1、1.3 扩展可读取和设置工具输出展开状态，与终端命令及可配置快捷键同步。展开时从当前分支读取已保存的工具结果，按终端宽度分页，保持编辑器焦点。RPC 读取固定返回假，设置不会发出 UI 请求。
 - 1.1、1.3 扩展可读取主草稿全文并在游标处粘贴。终端折叠长文本，RPC 读取返回空字符串，粘贴复用既有消息。

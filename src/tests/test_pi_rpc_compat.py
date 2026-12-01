@@ -614,6 +614,92 @@ console.log(JSON.stringify(snapshots));
                 delay = schedule.call_args.args[0] * 1000 if indicator.timer is not None else None
                 self.assertEqual([line, delay], expected, operation)
 
+    def test_interactive_header_footer_lifecycle_matches_pi(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.key_binding import KeyBindings
+        from prompt_toolkit.layout import Window
+        from prompt_toolkit.output import DummyOutput
+        from _runtime.model_catalog import API_KEYS
+        from terminal_agent import TerminalExtensionView
+        from themes import builtin_theme
+
+        upstream = Path(os.environ["CORPS_PI_CHECKOUT"]) / "packages/coding-agent"
+        script = """
+import {InteractiveMode} from "./src/modes/interactive/interactive-mode.ts";
+import {initTheme} from "./src/modes/interactive/theme/theme.ts";
+import {FooterDataProvider} from "./src/core/footer-data-provider.ts";
+import {Container} from "@earendil-works/pi-tui";
+initTheme("dark");
+const mode = Object.create(InteractiveMode.prototype), trace = [];
+Object.assign(mode, {ui: {requestRender() {}}, builtInHeader: {}, footer: {}, toolOutputExpanded: false,
+    headerContainer: new Container(), footerContainer: new Container(), loadedResourcesContainer: new Container(),
+    chatContainer: new Container(), footerDataProvider: new FooterDataProvider(process.env.PI_CODING_AGENT_DIR), showStatus() {}});
+mode.headerContainer.addChild(mode.builtInHeader);
+mode.footerDataProvider.setExtensionStatus("task", " A  B ");
+mode.footerDataProvider.setAvailableProviderCount(2);
+const ui = mode.createExtensionUIContext();
+const header = name => (app, theme) => {
+    trace.push([name, app === mode.ui, theme.name]);
+    return {setExpanded: v => trace.push([name,v]), dispose: () => trace.push(["dispose",name])};
+};
+ui.setHeader(header("one")); ui.setToolsExpanded(true); ui.setToolsExpanded(true); ui.setHeader(header("two"));
+ui.setFooter((app, theme, data) => {
+    trace.push([app === mode.ui, theme.name, data.getGitBranch(), data.getExtensionStatuses().get("task"), data.getAvailableProviderCount()]);
+    return {dispose: () => trace.push(["dispose","footer"])};
+});
+ui.setHeader(undefined); ui.setFooter(undefined);
+trace.push([mode.headerContainer.children.includes(mode.builtInHeader), mode.footerContainer.children.includes(mode.footer)]);
+mode.footerDataProvider.dispose(); console.log(JSON.stringify(trace));
+"""
+        with tempfile.TemporaryDirectory() as root:
+            env = {**os.environ, "PI_CODING_AGENT_DIR": root, "PI_OFFLINE": "1", "HOME": root, "USERPROFILE": root}
+            pi = subprocess.run([shutil.which("node"), "--import", (upstream / "src/experimental/source-resolver.ts").as_uri(),
+                                 "--input-type=module", "-e", script], cwd=upstream, env=env, capture_output=True, timeout=20)
+            self.assertEqual(pi.returncode, 0, pi.stderr.decode(errors="replace"))
+            trace = []
+            async def exercise():
+                prompt = PromptSession(key_bindings=KeyBindings())
+                cli = SimpleNamespace(theme=builtin_theme("dark"), tool_output_expanded=False, provider="p", model="m")
+                view = TerminalExtensionView(prompt, cli)
+                view.update({"method": "setStatus", "statusKey": "task", "statusText": " A  B "}, cli.theme)
+                def header(name):
+                    def build(app, theme):
+                        trace.append([name, app is prompt.app, theme.name])
+                        window = Window()
+                        window.set_expanded = lambda v: trace.append([name, v])
+                        window.dispose = lambda: trace.append(["dispose", name])
+                        return window
+                    return build
+                def footer(app, theme, data):
+                    trace.append([app is prompt.app, theme.name, data.get_git_branch(),
+                                  data.get_extension_statuses()["task"], data.get_available_provider_count()])
+                    window = Window()
+                    window.dispose = lambda: trace.append(["dispose", "footer"])
+                    return window
+                view.set_bar("header", header("one"))
+                cli.tool_output_expanded = True
+                view.header_expanded(True)
+                view.set_bar("header", header("two"))
+                view.set_bar("footer", footer)
+                view.set_bar("header", None)
+                view.set_bar("footer", None)
+                trace.append([not view.header.children, not view.footer.children])
+            config = {name: {"baseUrl": "http://127.0.0.1:9/v1", "apiKeyEnv": "FIXTURE_KEY", "models": ids}
+                      for name, ids in (("billing", ["one", "two"]), ("reports", ["three"]))}
+            (Path(root) / "models.json").write_text(json.dumps({"providers": config}), encoding="utf-8")
+            fixtures = dict.fromkeys(API_KEYS.values(), "")
+            fixtures.update(CORPS_CONFIG_DIR=root, FIXTURE_KEY="offline")
+            with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()), \
+                    patch("terminal_footer.Path.cwd", return_value=Path(root)), \
+                    patch.dict(os.environ, fixtures):
+                asyncio.run(exercise())
+            self.assertEqual(trace, json.loads(pi.stdout))
+
     def test_extension_display_updates_need_no_reply(self):
         with ExitStack() as stack:
             root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -623,6 +709,8 @@ console.log(JSON.stringify(snapshots));
         ui.setStatus("build", "Running"); ui.setStatus("build", ""); ui.setStatus("build", undefined);
         ui.setWidget("notes", ["one", "two"]); ui.setWidget("notes", [], {placement: "belowEditor"});
         ui.setWidget("notes", () => { throw Error("RPC invoked a widget factory"); });
+        const unsupportedFactory = () => { throw Error("RPC invoked a header/footer factory"); };
+        ui.setHeader(unsupportedFactory); ui.setFooter(unsupportedFactory); ui.setHeader(); ui.setFooter();
         ui.setWidget("notes", undefined, {placement: "aboveEditor"});
         ui.setTitle("窗口"); ui.setEditorText("草稿\\r\\n\\tend"); ui.setEditorText("");
         ui.pasteToEditor("raw\\r\\n\\ttext");
@@ -652,6 +740,10 @@ console.log(JSON.stringify(snapshots));
         def factory(app, theme):
             raise AssertionError("RPC invoked a widget factory")
         ui.set_widget("notes", factory)
+        ui.set_header(factory)
+        ui.set_footer(factory)
+        ui.set_header()
+        ui.set_footer()
         ui.set_widget("notes", None, placement="aboveEditor")
         ui.set_title("窗口")
         ui.set_editor_text("草稿\\r\\n\\tend")

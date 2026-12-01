@@ -111,6 +111,16 @@ class ExtensionUI:
     def set_title(self, title: str):
         self._request("setTitle", {"title": title})
 
+    def set_header(self, factory=None):
+        if factory is not None and not callable(factory):
+            raise ValueError("Header requires a component factory")
+        self._request("setHeader", {"factory": factory})
+
+    def set_footer(self, factory=None):
+        if factory is not None and not callable(factory):
+            raise ValueError("Footer requires a component factory")
+        self._request("setFooter", {"factory": factory})
+
     def set_editor_text(self, text: str):
         self._request("set_editor_text", {"text": text})
 

@@ -750,6 +750,7 @@ class PythonExtensionTest(unittest.TestCase):
         cli.history = None
         ui = self.resources.ui
         prompts, titles, turns, contexts, disposed = [], [], [], [], []
+        chrome_events = []
         pressed_enter = threading.Event()
         class Output(DummyOutput):
             def set_title(self, title):
@@ -762,6 +763,16 @@ class PythonExtensionTest(unittest.TestCase):
             prompts.append(prompt)
             return prompt
         cli._prompt_session = prompt_session
+        def header(app, theme):
+            component = Window(FormattedTextControl("CUSTOM-HEADER"), height=1)
+            component.set_expanded = lambda value: chrome_events.append(("expanded", value))
+            component.dispose = lambda: chrome_events.append("header closed")
+            return component
+        def footer(app, theme, data):
+            statuses = data.get_extension_statuses()
+            component = Window(FormattedTextControl(lambda: "CUSTOM-FOOTER " + statuses.get("z", "")), height=1)
+            component.dispose = lambda: chrome_events.append("footer closed")
+            return component
         def factory(app, theme):
             self.assertIs(app, prompts[0].app)
             self.assertEqual(theme, cli.theme)
@@ -815,6 +826,8 @@ class PythonExtensionTest(unittest.TestCase):
                 pipe.send_text("!\r")
                 await until(lambda: contexts and not prompts[-1].app.is_running)
                 def replace():
+                    ui.set_header(header)
+                    ui.set_footer(footer)
                     ui.set_widget("moving", ["MOVED"], placement="belowEditor")
                     ui.set_widget("notes")
                     ui.set_status("a")
@@ -825,12 +838,21 @@ class PythonExtensionTest(unittest.TestCase):
                 pipe.send_text("reply\r")
                 await until(lambda: "MOVED" in screen() and "modal" in screen() and cli._turn_control is None)
                 self.assertLess(screen().index("modal"), screen().index("MOVED"))
+                self.assertLess(screen().index("CUSTOM-HEADER"), screen().index("modal"))
+                self.assertLess(screen().index("MOVED"), screen().index("CUSTOM-FOOTER SECOND"))
+                pipe.send_text("\x0f")
+                await until(lambda: ("expanded", True) in chrome_events)
                 self.assertNotIn("FIRST", screen())
-                self.assertNotIn("CUSTOM", screen())
+                self.assertNotIn("CUSTOM", screen().splitlines())
                 self.assertNotIn("ROW00", screen())
                 self.assertEqual(disposed, ["CUSTOM"])
                 old = prompts[-1].default_buffer.document
                 self.assertEqual((old.text, old.cursor_position), ("after\n    modal!", len("after\n    modal!")))
+                def invalid_footer(app, theme, data):
+                    raise ValueError("factory failed")
+                with self.assertRaisesRegex(ValueError, "factory failed"):
+                    await asyncio.to_thread(contexts[0].run, ui.set_footer, invalid_footer)
+                await until(lambda: "CUSTOM-FOOTER" not in screen() and "SECOND" in screen())
                 await asyncio.to_thread(contexts[0].run, ui.set_editor_text, "")
                 self.assertEqual(prompts[-1].default_buffer.text, "")
                 self.assertEqual(turns, ["start!"])
@@ -841,6 +863,9 @@ class PythonExtensionTest(unittest.TestCase):
                 await until(lambda: len(prompts) == 2 and prompts[-1].app.is_running and screen())
                 self.assertNotIn("MOVED", screen())
                 self.assertNotIn("SECOND", screen())
+                self.assertNotIn("CUSTOM-HEADER", screen())
+                self.assertIn(cli.session.name + " >", screen())
+                self.assertEqual(chrome_events, [("expanded", False), ("expanded", True), "footer closed", "header closed"])
                 self.assertEqual(titles, ["Panel", None])
                 pipe.send_text("/exit\r")
                 await asyncio.wait_for(run, 3)
@@ -851,6 +876,50 @@ class PythonExtensionTest(unittest.TestCase):
         with patch.dict(os.environ, {"TERM": "xterm"}), create_pipe_input() as pipe, \
                 create_app_session(input=pipe, output=Output()):
             asyncio.run(exercise(pipe))
+
+    def test_footer_follows_worktree_head_and_releases_branch_listeners(self):
+        from types import SimpleNamespace
+        from terminal_footer import FooterData
+
+        metadata = self.root / "metadata"
+        checkout = self.root / "checkout"
+        metadata.mkdir()
+        checkout.mkdir()
+        (checkout / ".git").write_text("gitdir: ../metadata\n", encoding="utf-8")
+        head = metadata / "HEAD"
+        head.write_text("ref: refs/heads/feature/one\n", encoding="utf-8")
+        async def scenario():
+            statuses = {"a": " initial "}
+            data = FooterData(SimpleNamespace(), statuses, lambda: None)
+            read_only = data.get_extension_statuses()
+            with self.assertRaises(TypeError):
+                read_only["a"] = "changed"
+            statuses["b"] = "updated"
+            self.assertEqual(read_only["b"], "updated")
+            changed = asyncio.Event()
+            callback = Mock(side_effect=changed.set)
+            try:
+                self.assertEqual(data.get_git_branch(), "feature/one")
+                unsubscribe = data.on_branch_change(callback)
+                replacement = metadata / "HEAD.lock"
+                replacement.write_text("a" * 40 + "\n", encoding="utf-8")
+                replacement.replace(head)
+                await asyncio.wait_for(changed.wait(), 4)
+                self.assertEqual(data.get_git_branch(), "detached")
+                unsubscribe()
+                unsubscribe()
+                changed.clear()
+                data.on_branch_change(changed.set)
+                head.unlink()
+                await asyncio.wait_for(changed.wait(), 4)
+                self.assertIsNone(data.get_git_branch())
+                callback.assert_called_once_with()
+            finally:
+                data._close()
+                await asyncio.gather(data._watcher, return_exceptions=True)
+            self.assertTrue(data._watcher.cancelled())
+        with patch("terminal_footer.Path.cwd", return_value=checkout):
+            asyncio.run(scenario())
 
     def test_replacing_a_draft_retires_markers_and_preserves_undo(self):
         from prompt_toolkit.buffer import Buffer

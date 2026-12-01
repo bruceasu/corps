@@ -116,6 +116,19 @@ ui.set_working_indicator(["·", "●"], interval_ms=160)
 
 单个画格会静止显示，传入 `[]` 会保留文字并收起动画。`ui.set_working_visible(False)` 隐藏整行，传入 `True` 可在执行期间重新显示。分别调用 `ui.set_working_message()` 和 `ui.set_working_indicator()` 会还原预设文字 `Working` 和每 80 毫秒切换的动画。回合结束时提示自动消失，下一个回合沿用本次会话的设置，`/reload` 会还原预设。RPC 客户端无需处理这三个方法。
 
+交互终端的扩展可以用 `ui.set_header(factory)` 替换输入区的会话标题，用 `ui.set_footer(factory)` 替换底部状态行。工厂返回 prompt_toolkit 组件。例如，以下页尾会随 Git 分支切换更新。
+
+```python
+from prompt_toolkit.layout import FormattedTextControl, Window
+
+def branch_footer(app, theme, data):
+    return Window(FormattedTextControl(lambda: data.get_git_branch() or "未进入仓库"), height=1)
+
+ui.set_footer(branch_footer)
+```
+
+页首工厂接收 `(app, theme)`。组件可用 `set_expanded(bool)` 跟随 Ctrl+O 的展开状态。页尾工厂还会收到 `data`，可以读取 `get_extension_statuses()` 和 `get_available_provider_count()`，或用 `on_branch_change(callback)` 订阅分支变化。订阅返回一个取消函数。调用 `ui.set_header()` 或 `ui.set_footer()` 会恢复系统显示。组件被替换、重载或退出时，如果有 `dispose()` 就会被调用。RPC 模式会跳过这两种工厂。
+
 RPC 的 `get_commands` 返回扩展命令、提示模板和 Skills，以及从文件加载的命令来源。将 `/名称 参数` 作为 `prompt` 的 `message` 即可使用。移植进度见 [FD-161](docs/features/FD-161/FD-161_CORPS_PI_OAUTH.md)。
 
 ### 本地扩展包

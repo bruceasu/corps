@@ -407,6 +407,8 @@ class ChatCliCommandsMixin:
     def set_tools_expanded(self, expanded):
         if self.tool_output_expanded != expanded:
             self.tool_output_expanded = expanded
+            if self._on_tools_expanded:
+                self._on_tools_expanded(expanded)
             refresh = self._refresh_tool_history
             if refresh is not None:
                 refresh()

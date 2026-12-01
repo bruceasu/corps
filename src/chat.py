@@ -231,6 +231,7 @@ class ChatCli(ChatCliCommandsMixin):
         self._builtin_commands = self.command_meta.copy()
         self.tool_output_expanded = False
         self._refresh_tool_history = None
+        self._on_tools_expanded = None
         self.theme = builtin_theme("system")
         if system:
             self.session.add_message("system", system)
