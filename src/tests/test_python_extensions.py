@@ -404,6 +404,137 @@ class PythonExtensionTest(unittest.TestCase):
         self.assertEqual(turns, ["go", "draft\nli*ne"])
         self.assertEqual(answers, [None])
 
+    def test_sdk_tool_expansion_and_preview_lengths(self):
+        from io import StringIO
+        from rich.console import Console
+        from chat import ChatCli
+
+        ui = self.resources.ui
+        self.assertFalse(ui.get_tools_expanded())
+        ui.set_tools_expanded(True)
+        self.assertFalse(ui.get_tools_expanded())
+        with self.assertRaises(ValueError):
+            ui.set_tools_expanded("false")
+
+        cli = ChatCli("openai", "fixture", self.root / "knowledge", session_manager=self.agent.session_manager)
+        result = {"ok": True, "output": "[/literal]" + "x" * 190 + "AFTER_PREVIEW" + "x" * 4000 + "AFTER_LIMIT"}
+        output = StringIO()
+        cli.console = Console(file=output, width=5000, color_system=None)
+        def display(fields):
+            if fields["method"] == "getToolsExpanded":
+                return cli.tool_output_expanded
+            cli.set_tools_expanded(fields["expanded"])
+        self.agent.ui = display
+        def inspect(_):
+            for state in (False, True, False):
+                ui.set_tools_expanded(state)
+                self.assertIs(ui.get_tools_expanded(), state)
+                cli.on_action_finished({"name": "fixture"}, result)
+        self.resources.register_command("inspect-output", "Inspect tool output", inspect)
+        self.agent.prompt("/inspect-output")
+        lines = output.getvalue().splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(all("[/literal]" in line and "AFTER_LIMIT" not in line for line in lines))
+        self.assertEqual(["AFTER_PREVIEW" in line for line in lines], [False, True, False])
+
+    def test_terminal_tool_expansion_shortcut_command_history_and_active_turn(self):
+        from contextvars import copy_context
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from chat import ChatCli
+        from terminal_agent import run_terminal
+
+        cli = ChatCli("openai", "fixture", self.root / "knowledge", session_manager=self.agent.session_manager)
+        cli.history = None
+        cli.persist = False
+        ui = self.resources.ui
+        contexts, prompts = [], []
+        entered, record, finish = (threading.Event() for _ in range(3))
+        def expand(_):
+            contexts.append(copy_context())
+            self.assertFalse(ui.get_tools_expanded())
+            ui.set_tools_expanded(True)
+            ui.set_tools_expanded(True)
+        self.resources.register_command("expand-results", "Expand output", expand)
+        cli.use_resources(self.resources)
+        cli.session.add_message("tool", "PREVIOUS-BRANCH-OUTPUT").pi_fields["toolName"] = "read"
+        cli.session.add_message("assistant", "[action] tool inspect")
+        cli.session.add_message("assistant", "[action-result]\n" + "\n".join(f"row-{i:02}" for i in range(30)))
+        cli.session.add_message("user", "PRIVATE-QUESTION")
+        def turn(*_):
+            entered.set()
+            if record.wait(5):
+                cli.session.add_message("tool", "CHECKPOINT-OUTPUT").pi_fields["toolName"] = "read"
+                cli._checkpoint()
+            finish.wait(5)
+        cli._complete_turn = turn
+        original = cli._prompt_session
+        def prompt_session(pastes):
+            prompt = original(pastes)
+            prompts.append(prompt)
+            return prompt
+        cli._prompt_session = prompt_session
+        def screen():
+            frame = prompts[-1].app.renderer.last_rendered_screen if prompts else None
+            return "" if frame is None else "\n".join(
+                "".join(row[x].char for x in sorted(row)).rstrip() for _, row in sorted(frame.data_buffer.items()))
+        async def until(check):
+            async def wait():
+                while not check():
+                    await asyncio.sleep(0.01)
+            await asyncio.wait_for(wait(), 4)
+        async def exercise(pipe):
+            run = asyncio.create_task(run_terminal(cli))
+            try:
+                pipe.send_text("/expand-results\r")
+                await until(lambda: "row-00" in screen())
+                self.assertNotIn("PRIVATE-QUESTION", screen())
+                pipe.send_text("draft\x1b\x1b[6~")
+                await until(lambda: "row-00" not in screen() and "draft" in screen())
+                pipe.send_text("\x1b\x1b[5~\x1b\x1b[5~")
+                await until(lambda: "PREVIOUS-BRANCH-OUTPUT" in screen())
+                self.assertEqual(prompts[-1].default_buffer.text, "draft")
+                pipe.send_text("\x0f")
+                await until(lambda: not cli.tool_output_expanded and "PREVIOUS-BRANCH-OUTPUT" not in screen())
+                self.assertFalse(await asyncio.to_thread(contexts[0].run, ui.get_tools_expanded))
+                pipe.send_text("\r")
+                self.assertTrue(await asyncio.to_thread(entered.wait, 4))
+                pipe.send_text("/tools\r")
+                await until(lambda: cli.tool_output_expanded and "row-00" in screen())
+                self.assertTrue(await asyncio.to_thread(contexts[0].run, ui.get_tools_expanded))
+                record.set()
+                await until(lambda: "CHECKPOINT-OUTPUT" in screen())
+                await asyncio.to_thread(contexts[0].run, ui.set_tools_expanded, False)
+                await until(lambda: "CHECKPOINT-OUTPUT" not in screen())
+                finish.set()
+                await until(lambda: cli._turn_control is None and prompts[-1].app.is_running)
+                config = self.resources.home
+                config.mkdir(exist_ok=True, parents=True)
+                (config / "keybindings.json").write_text('{"app.tools.expand":"f7"}', encoding="utf-8")
+                pipe.send_text("/reload\r")
+                await until(lambda: len(prompts) == 2 and prompts[-1].app.is_running)
+                pipe.send_text("\x1b[18~")
+                await until(lambda: "CHECKPOINT-OUTPUT" in screen())
+                pipe.send_text("/tree 1\r")
+                await until(lambda: "PREVIOUS-BRANCH-OUTPUT" in screen())
+                self.assertNotIn("CHECKPOINT-OUTPUT", screen())
+                pipe.send_text("/new other\r")
+                await until(lambda: cli.session.name == "other" and "other >" in screen())
+                self.assertTrue(cli.tool_output_expanded)
+                self.assertNotIn("CHECKPOINT-OUTPUT", screen())
+                self.assertNotIn("PREVIOUS-BRANCH-OUTPUT", screen())
+                pipe.send_text("/exit\r")
+                await asyncio.wait_for(run, 4)
+            finally:
+                record.set()
+                finish.set()
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+        with patch.dict(os.environ, {"TERM": "xterm"}), create_pipe_input() as pipe, \
+                create_app_session(input=pipe, output=DummyOutput()):
+            asyncio.run(exercise(pipe))
+
     def test_terminal_extension_display_layout_draft_and_reload(self):
         from contextvars import copy_context
         from prompt_toolkit.application import create_app_session

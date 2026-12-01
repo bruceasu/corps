@@ -397,8 +397,15 @@ class ChatCliCommandsMixin:
         print("Theme updated for this session.")
 
     def _cmd_tools(self, args):
-        self.tool_output_expanded = not self.tool_output_expanded
-        print("Tool output expanded." if self.tool_output_expanded else "Tool output collapsed.")
+        self.set_tools_expanded(not self.tool_output_expanded)
+
+    def set_tools_expanded(self, expanded):
+        if self.tool_output_expanded != expanded:
+            self.tool_output_expanded = expanded
+            refresh = self._refresh_tool_history
+            if refresh is not None:
+                refresh()
+            print("Tool output expanded." if expanded else "Tool output collapsed.")
 
     def _cmd_models(self, args):
         query = args.strip().casefold()

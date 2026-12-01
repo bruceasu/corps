@@ -70,6 +70,10 @@ class RpcDialogs:
         self.closed = False
 
     def request(self, fields, turn):
+        if fields["method"] == "getToolsExpanded":
+            return False
+        if fields["method"] == "setToolsExpanded":
+            return None
         if fields["method"] == "getEditorText":
             return ""
         if "widgetFactory" in fields:

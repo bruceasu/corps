@@ -101,6 +101,8 @@ ui.set_editor_text("请检查集成测试结果")
 
 交互终端中，`ui.paste_to_editor(text)` 在主草稿的游标处插入文本。超过 10 行或 1,000 个 UTF-16 码元的粘贴内容会折叠显示。`ui.get_editor_text()` 读回完整草稿，提交和输入历史也使用全文。扩展对话框打开期间，这两个方法仍操作主草稿。RPC 沿用 Pi 的约定，读取返回 `""`，粘贴发送 `set_editor_text`，由客户端替换编辑区内容。
 
+`ui.get_tools_expanded()` 读取工具输出的展开状态，`ui.set_tools_expanded(True)` 展开，传入 `False` 收起。终端默认收起，与 `/tools` 和 Ctrl+O 共用开关，快捷键可在 `keybindings.json` 中通过 `app.tools.expand` 修改。展开时，输入框上方显示当前会话分支已记录的工具结果，先显示最近一条。先按 Esc 再按 PageUp 或 PageDown 可以翻页和切换结果，输入草稿会保留。实时成功预览在收起和展开时分别最多显示 200 和 4,000 个字符。RPC 读取固定返回 `False`，设置操作不会发送消息。
+
 RPC 的 `get_commands` 返回扩展命令、提示模板和 Skills，以及从文件加载的命令来源。将 `/名称 参数` 作为 `prompt` 的 `message` 即可使用。移植进度见 [FD-161](docs/features/FD-161/FD-161_CORPS_PI_OAUTH.md)。
 
 ### 本地扩展包

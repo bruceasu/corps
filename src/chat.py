@@ -25,6 +25,7 @@ except Exception:
 try:
     from rich.console import Console
     from rich.markdown import Markdown
+    from rich.markup import escape
     from rich.panel import Panel
     from rich.live import Live
     from rich.table import Table
@@ -228,6 +229,7 @@ class ChatCli(ChatCliCommandsMixin):
         })
         self._builtin_commands = self.command_meta.copy()
         self.tool_output_expanded = False
+        self._refresh_tool_history = None
         self.theme = {"accent": "cyan", "assistant": "blue"}
         if system:
             self.session.add_message("system", system)
@@ -287,6 +289,9 @@ class ChatCli(ChatCliCommandsMixin):
                     print(f"\nError: {e}")
 
     def _checkpoint(self):
+        refresh = self._refresh_tool_history
+        if self.tool_output_expanded and refresh is not None:
+            refresh()
         if self.persist:
             self.session_manager.save_session(self.session)
 
@@ -457,7 +462,7 @@ class ChatCli(ChatCliCommandsMixin):
             """Alt+S (Escape then s) submits the current multiline buffer."""
             event.app.current_buffer.validate_and_handle()
 
-        @key_bindings.add("c-o")
+        @key_bindings.add(*keys("app.tools.expand", "c-o"))
         def _(event):
             self._cmd_tools("")
 
@@ -619,18 +624,17 @@ class ChatCli(ChatCliCommandsMixin):
 
     def on_action_finished(self, action: Dict[str, Any], result: Dict[str, Any]):
         if result.get("ok"):
-            output = result.get('output', '')
-            if isinstance(output, str):
-                preview = output[:4000 if self.tool_output_expanded else 200]
-            else:
-                preview = str(output)[:4000 if self.tool_output_expanded else 200]
+            output = str(result.get("output", ""))
+            limit = 4000 if self.tool_output_expanded else 200
+            preview = output[:limit]
             if self.console:
-                self.console.print(f"  [bold green]SUCCESS:[/] [dim]{preview}...[/]")
+                suffix = "..." if len(output) > limit else ""
+                self.console.print(f"  [bold green]SUCCESS:[/] [dim]{escape(preview)}{suffix}[/]")
             else:
                 print(f"SUCCESS: {preview}")
         else:
             if self.console:
-                self.console.print(f"  [bold red]FAILED:[/] {result.get('error')}")
+                self.console.print(f"  [bold red]FAILED:[/] {escape(str(result.get('error')))}")
             else:
                 print(f"FAILED: {result.get('error')}")
 

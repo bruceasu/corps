@@ -504,6 +504,12 @@ console.log(JSON.stringify(output));
         ui.pasteToEditor("raw\\r\\n\\ttext");
         ui.notify("read=" + ui.getEditorText());
         ui.pasteToEditor("");
+        const expanded = [ui.getToolsExpanded()];
+        for (const value of [true, true, false]) {
+            ui.setToolsExpanded(value);
+            expanded.push(ui.getToolsExpanded());
+        }
+        ui.notify(JSON.stringify(expanded));
         ui.notify("done");
     }});
 }""", encoding="utf-8")
@@ -525,6 +531,12 @@ console.log(JSON.stringify(output));
         ui.paste_to_editor("raw\\r\\n\\ttext")
         ui.notify("read=" + ui.get_editor_text())
         ui.paste_to_editor("")
+        import json
+        expanded = [ui.get_tools_expanded()]
+        for value in (True, True, False):
+            ui.set_tools_expanded(value)
+            expanded.append(ui.get_tools_expanded())
+        ui.notify(json.dumps(expanded, separators=(",", ":")))
         ui.notify("done")
     api.register_command("display", "Update UI", update)
 """, encoding="utf-8")
@@ -541,6 +553,7 @@ console.log(JSON.stringify(output));
                 {"method": "set_editor_text", "text": "raw\r\n\ttext"},
                 {"method": "notify", "message": "read="},
                 {"method": "set_editor_text", "text": ""},
+                {"method": "notify", "message": "[false,false,false,false]"},
                 {"method": "notify", "message": "done"},
             ]
             for client in self.clients(stack, root=root, extensions={"pi": pi, "corps": corps}):

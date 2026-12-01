@@ -93,3 +93,11 @@ class ExtensionUI:
 
     def paste_to_editor(self, text: str):
         self._request("pasteToEditor", {"text": text})
+
+    def get_tools_expanded(self) -> bool:
+        return self._request("getToolsExpanded", {}) is True
+
+    def set_tools_expanded(self, expanded: bool):
+        if not isinstance(expanded, bool):
+            raise ValueError("Tool output expansion requires True or False")
+        self._request("setToolsExpanded", {"expanded": expanded})

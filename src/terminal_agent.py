@@ -16,6 +16,7 @@ from prompt_toolkit.utils import is_dumb_terminal
 from _runtime.turn_control import TurnControl
 from extension_ui import DIALOG_METHODS, use_extension_ui
 from terminal_draft import DraftPastes, normalize_text
+from terminal_tools import ToolOutputHistory
 
 
 def _dialog_choices(keys, options, confirm):
@@ -94,8 +95,9 @@ async def _read_until_cancelled(read, cancelled):
 
 
 class TerminalExtensionView:
-    def __init__(self, prompt):
+    def __init__(self, prompt, cli):
         self.prompt = prompt
+        self.tool_history = ToolOutputHistory(cli)
         self.dialog_app = None
         self.statuses = {}
         self.widgets = {}
@@ -108,6 +110,7 @@ class TerminalExtensionView:
         status = Window(FormattedTextControl(lambda: " ".join(self.statuses[k] for k in sorted(self.statuses))),
                         height=1, style="class:bottom-toolbar")
         prompt.layout.container = HSplit([
+            self.tool_history.attach(prompt),
             ConditionalContainer(above, ~is_done & Condition(lambda: bool(above.children))),
             prompt.layout.container,
             ConditionalContainer(below, ~is_done & Condition(lambda: bool(below.children))),
@@ -166,9 +169,13 @@ class TerminalExtensionView:
             self.prompt.output.set_title("".join(ch for ch in fields["title"] if ch.isprintable()))
             self.prompt.output.flush()
             self.title_set = True
+        self.invalidate()
+
+    def invalidate(self):
         self.prompt.app.invalidate()
-        if self.dialog_app is not None:
-            self.dialog_app.invalidate()
+        dialog = self.dialog_app
+        if dialog is not None:
+            dialog.invalidate()
 
 
 async def terminal_dialog(fields, *, stopped=None, view=None):
@@ -247,7 +254,7 @@ async def terminal_dialog(fields, *, stopped=None, view=None):
 async def run_terminal(cli):
     pastes = DraftPastes()
     prompt = cli._prompt_session(pastes)
-    view = TerminalExtensionView(prompt)
+    view = TerminalExtensionView(prompt, cli)
     loop = asyncio.get_running_loop()
     loop_thread = get_ident()
     reader = None
@@ -273,7 +280,11 @@ async def run_terminal(cli):
         if closing or (control is not None and control.stop.is_set()):
             return
         method = fields["method"]
-        if method in ("setStatus", "setWidget", "setTitle"):
+        if method == "getToolsExpanded":
+            return cli.tool_output_expanded
+        if method == "setToolsExpanded":
+            cli.set_tools_expanded(fields["expanded"])
+        elif method in ("setStatus", "setWidget", "setTitle"):
             view.update(fields, cli.theme)
         elif method in ("getEditorText", "pasteToEditor", "set_editor_text"):
             pending = reader is not None and not reader.done() and not prompt.app.is_done and dialog is None
@@ -354,6 +365,7 @@ async def run_terminal(cli):
         return asyncio.create_task(asyncio.to_thread(cli._complete_turn, text, control, confirm))
 
     with patch_stdout(), use_extension_ui(display):
+        cli._refresh_tool_history = lambda: view.invalidate()
         try:
             while True:
                 if reader is None:
@@ -393,6 +405,8 @@ async def run_terminal(cli):
                         if text == "/abort":
                             control.stop.set()
                             print("Stopping after the current operation settles…")
+                        elif text == "/tools":
+                            cli._cmd_tools("")
                         elif text.startswith(("/follow ", "/steer ")) or text and not text.startswith(("/", "!")):
                             followup = text.startswith("/follow ")
                             content = text.split(None, 1)[1] if text.startswith(("/follow ", "/steer ")) else text
@@ -419,7 +433,7 @@ async def run_terminal(cli):
                                 if reload_resources:
                                     view.reset()
                                     prompt = cli._prompt_session(pastes)
-                                    view = TerminalExtensionView(prompt)
+                                    view = TerminalExtensionView(prompt, cli)
                             except Exception as error:
                                 print(f"Error: {error}")
                         else:
@@ -449,6 +463,7 @@ async def run_terminal(cli):
                         worker = cli._turn_control = None
         finally:
             closing = True
+            cli._refresh_tool_history = None
             if dialog is not None:
                 dialog.cancel()
             if reader is not None:
