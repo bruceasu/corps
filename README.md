@@ -107,6 +107,15 @@ ui.set_editor_text("请检查集成测试结果")
 
 `ui.set_theme("dark")` 成功后把名称写入用户设置。若要临时调整颜色，可修改 `ui.get_theme("dark")` 返回的调色盘，再将它传给 `ui.set_theme(palette)`。两种调用均返回含 `success` 的字典，失败时可读取 `error`。指定不存在的名称会让终端恢复为 `system`，原有偏好仍可在下次启动时使用。RPC 模式沿用 Pi 行为，主题列表为空，按名称读取返回 `None`，切换返回失败，三个操作均无需客户端应答。
 
+要让用户知道一个较长的回合正在做什么，扩展可以在回合开始前或执行期间更改终端提示。
+
+```python
+ui.set_working_message("正在核对文件")
+ui.set_working_indicator(["·", "●"], interval_ms=160)
+```
+
+单个画格会静止显示，传入 `[]` 会保留文字并收起动画。`ui.set_working_visible(False)` 隐藏整行，传入 `True` 可在执行期间重新显示。分别调用 `ui.set_working_message()` 和 `ui.set_working_indicator()` 会还原预设文字 `Working` 和每 80 毫秒切换的动画。回合结束时提示自动消失，下一个回合沿用本次会话的设置，`/reload` 会还原预设。RPC 客户端无需处理这三个方法。
+
 RPC 的 `get_commands` 返回扩展命令、提示模板和 Skills，以及从文件加载的命令来源。将 `/名称 参数` 作为 `prompt` 的 `message` 即可使用。移植进度见 [FD-161](docs/features/FD-161/FD-161_CORPS_PI_OAUTH.md)。
 
 ### 本地扩展包

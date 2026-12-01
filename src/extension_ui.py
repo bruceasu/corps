@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from math import isfinite
 from themes import builtin_theme
 
 
@@ -70,6 +71,28 @@ class ExtensionUI:
         if text is not None:
             fields["statusText"] = text
         self._request("setStatus", fields)
+
+    def set_working_message(self, message: str | None = None):
+        if message is not None and not isinstance(message, str):
+            raise ValueError("Working message must be text")
+        self._request("setWorkingMessage", {} if message is None else {"message": message})
+
+    def set_working_visible(self, visible: bool):
+        if not isinstance(visible, bool):
+            raise ValueError("Working visibility requires True or False")
+        self._request("setWorkingVisible", {"visible": visible})
+
+    def set_working_indicator(self, frames=None, *, interval_ms=None):
+        fields = {}
+        if frames is not None:
+            if not isinstance(frames, (list, tuple)) or not all(isinstance(frame, str) for frame in frames):
+                raise ValueError("Working indicator frames must be a list of strings")
+            fields["frames"] = list(frames)
+        if interval_ms is not None:
+            if type(interval_ms) not in (int, float) or (type(interval_ms) is float and not isfinite(interval_ms)):
+                raise ValueError("Working indicator interval must be a finite number of milliseconds")
+            fields["intervalMs"] = interval_ms
+        self._request("setWorkingIndicator", fields)
 
     def set_widget(self, key: str, content=None, *, placement=None):
         fields = {"widgetKey": key}

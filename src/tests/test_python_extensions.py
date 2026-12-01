@@ -434,6 +434,104 @@ class PythonExtensionTest(unittest.TestCase):
         self.assertIsNone(ui.get_theme("dark"))
         self.assertEqual(ui.set_theme("dark"), {"success": False, "error": "UI not available"})
 
+    def test_terminal_working_indicator_updates_without_disturbing_the_editor(self):
+        from contextvars import copy_context
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from chat import ChatCli
+        from terminal_agent import run_terminal
+
+        ui = self.resources.ui
+        self.assertIsNone(ui.set_working_message())
+        self.assertIsNone(ui.set_working_visible(False))
+        self.assertIsNone(ui.set_working_indicator(["x"]))
+        self.assertRaises(ValueError, ui.set_working_indicator, "ab")
+        self.assertRaises(ValueError, ui.set_working_indicator, [1])
+        self.assertRaises(ValueError, ui.set_working_indicator, interval_ms=float("inf"))
+        cli = ChatCli("openai", "fixture", self.root / "knowledge", session_manager=self.agent.session_manager)
+        cli.history = None
+        prompts, contexts = [], []
+        release, started = threading.Event(), threading.Event()
+        def setup(_):
+            ui.set_status("build", "FOOTER")
+            ui.set_working_message("Scanning")
+            ui.set_working_indicator(["\x1b[31m[A]\x1b[0m", "[B]"], interval_ms=100)
+            ui.set_working_visible(False)
+            contexts.append(copy_context())
+        def run_turn(text, control, confirm):
+            started.set()
+            if text == "abort-me":
+                control.stop.wait(10)
+            else:
+                release.wait(10)
+        cli._complete_turn = run_turn
+        self.resources.register_command("indicator", "Configure the working row", setup)
+        cli.use_resources(self.resources)
+        original = PromptSession.prompt_async
+        async def observe(prompt, *args, **kwargs):
+            prompts.append(prompt)
+            return await original(prompt, *args, **kwargs)
+        def screen():
+            frame = prompts[-1].app.renderer.last_rendered_screen if prompts else None
+            return "" if frame is None else "\n".join("".join(row[x].char for x in sorted(row)).rstrip()
+                                                       for _, row in sorted(frame.data_buffer.items()))
+        async def until(check):
+            async def wait():
+                while not check():
+                    await asyncio.sleep(.01)
+            await asyncio.wait_for(wait(), 4)
+        async def exercise(pipe):
+            run = asyncio.create_task(run_terminal(cli))
+            try:
+                pipe.send_text("/indicator\rgo\r")
+                await until(lambda: contexts and started.is_set() and "FOOTER" in screen())
+                self.assertNotIn("Scanning", screen())
+                async def call(method, *args):
+                    return await asyncio.to_thread(contexts[0].copy().run, method, *args)
+                pipe.send_text("draft\x1b[D")
+                await until(lambda: prompts[-1].default_buffer.cursor_position == 4)
+                await call(ui.set_working_visible, True)
+                await until(lambda: "[A] Scanning" in screen())
+                frame = prompts[-1].app.renderer.last_rendered_screen
+                self.assertTrue(any(cell.char == "A" and "ansired" in cell.style
+                                    for row in frame.data_buffer.values() for cell in row.values()))
+                await until(lambda: "[B] Scanning" in screen())
+                await call(ui.set_working_indicator, [])
+                await until(lambda: "Scanning" in screen().splitlines())
+                modal = asyncio.create_task(call(ui.input, "Confirm phase"))
+                await until(lambda: "Confirm phase" in screen())
+                await call(ui.set_working_message, "Waiting")
+                await until(lambda: "Waiting" in screen())
+                await call(ui.set_working_visible, False)
+                await until(lambda: "Waiting" not in screen() and "FOOTER" in screen())
+                pipe.send_text("yes\r")
+                self.assertEqual(await asyncio.wait_for(modal, 4), "yes")
+                await until(lambda: "draft" in screen())
+                self.assertEqual(prompts[-1].default_buffer.cursor_position, 4)
+                await call(ui.set_working_visible, True)
+                await until(lambda: "Waiting" in screen())
+                release.set()
+                await until(lambda: cli._turn_control is None and "Waiting" not in screen())
+                self.assertEqual(prompts[-1].default_buffer.text, "draft")
+                await call(ui.set_editor_text, "/reload")
+                pipe.send_text("\r")
+                await until(lambda: "FOOTER" not in screen() and prompts[-1].app.is_running)
+                pipe.send_text("abort-me\r")
+                await until(lambda: "Working" in screen())
+                pipe.send_text("/abort\r")
+                await until(lambda: cli._turn_control is None and "Working" not in screen())
+                pipe.send_text("/exit\r")
+                await asyncio.wait_for(run, 4)
+            finally:
+                release.set()
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+        with patch.dict(os.environ, {"TERM": "xterm"}), create_pipe_input() as pipe, \
+                create_app_session(input=pipe, output=DummyOutput()), patch.object(PromptSession, "prompt_async", observe):
+            asyncio.run(exercise(pipe))
+
     def test_terminal_theme_switch_preserves_draft_widgets_and_preferences(self):
         from contextvars import copy_context
         from prompt_toolkit.application import create_app_session

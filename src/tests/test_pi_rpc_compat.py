@@ -544,6 +544,76 @@ stopThemeWatcher();
                 source["colors"]["accent"] = value
                 self.assertEqual(parse_theme(source)["accent"], rgb, value)
 
+    def test_working_indicator_matches_pi_during_live_updates(self):
+        from unittest.mock import Mock, patch
+        from prompt_toolkit.formatted_text.utils import fragment_list_to_text
+        from terminal_indicator import WorkingIndicator
+
+        actions = [
+            ["visible", True], ["start"], ["tick"], ["message", "Scanning"], ["tick"],
+            ["indicator", {"frames": ["A", "B"], "intervalMs": 250}], ["tick"], ["visible", True],
+            ["visible", False], ["message", ""], ["visible", True], ["tick"],
+            ["indicator", {"frames": ["●"]}], ["message", None], ["indicator", {"frames": []}],
+            ["indicator", {"frames": ["", "X"], "intervalMs": 0}], ["tick"],
+            ["indicator", None], ["end"], ["message", "Next"], ["start"], ["end"]]
+        upstream = Path(os.environ["CORPS_PI_CHECKOUT"]) / "packages/coding-agent"
+        script = """
+import { readFileSync } from "node:fs";
+import { stripVTControlCharacters } from "node:util";
+import { InteractiveMode } from "./src/modes/interactive/interactive-mode.ts";
+import { initTheme } from "./src/modes/interactive/theme/theme.ts";
+initTheme("dark");
+let tick, interval = null;
+globalThis.setInterval = (fn, ms) => {tick = fn; interval = ms; return {};};
+globalThis.clearInterval = () => {tick = undefined; interval = null;};
+const mode = Object.create(InteractiveMode.prototype);
+Object.assign(mode, {ui: {requestRender() {}}, editor: {}, defaultEditor: {setWorkingStatusIndicator() {}},
+    statusContainer: {clear() {}, addChild() {}}, options: {}, workingVisible: true, defaultWorkingMessage: "Working"});
+Object.defineProperty(mode, "session", {value: {isStreaming: false}});
+const ui = mode.createExtensionUIContext();
+const snapshots = JSON.parse(readFileSync(0, "utf8")).map(([action, value]) => {
+    if (action === "start") {mode.session.isStreaming = true; if (mode.workingVisible) mode.showWorkingStatusIndicator();}
+    if (action === "end") {mode.session.isStreaming = false; mode.clearStatusIndicator("working");}
+    if (action === "visible") ui.setWorkingVisible(value);
+    if (action === "message") ui.setWorkingMessage(value ?? undefined);
+    if (action === "indicator") ui.setWorkingIndicator(value ?? undefined);
+    if (action === "tick") tick();
+    const indicator = mode.activeStatusIndicator;
+    return [indicator ? stripVTControlCharacters(indicator.renderInBorder(80)) : null, interval];
+});
+console.log(JSON.stringify(snapshots));
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            env = {**os.environ, "PI_OFFLINE": "1", "PI_CODING_AGENT_DIR": directory,
+                   "HOME": directory, "USERPROFILE": directory}
+            pi = subprocess.run([shutil.which("node"), "--import", (upstream / "src/experimental/source-resolver.ts").as_uri(),
+                                 "--input-type=module", "-e", script], cwd=upstream, env=env,
+                                input=json.dumps(actions).encode(), capture_output=True, timeout=20)
+        self.assertEqual(pi.returncode, 0, pi.stderr.decode(errors="replace"))
+        indicator = WorkingIndicator(lambda: None)
+        with patch("terminal_indicator.asyncio.get_running_loop") as loop:
+            schedule = loop.return_value.call_later
+            schedule.side_effect = lambda delay, callback: Mock()
+            for operation, expected in zip(actions, json.loads(pi.stdout), strict=True):
+                action, *args = operation
+                previous = indicator.timer
+                if action == "start" or action == "end":
+                    indicator.set_active(action == "start")
+                elif action == "visible":
+                    indicator.set_visible(args[0])
+                elif action == "message":
+                    indicator.set_message(args[0])
+                elif action == "indicator":
+                    options = args[0] or {}
+                    indicator.set_indicator(options.get("frames"), options.get("intervalMs"))
+                else:
+                    schedule.call_args.args[1]()
+                if previous is not None and previous is not indicator.timer and action != "tick":
+                    previous.cancel.assert_called_once_with()
+                line = fragment_list_to_text(indicator.render()) if indicator.shown else None
+                delay = schedule.call_args.args[0] * 1000 if indicator.timer is not None else None
+                self.assertEqual([line, delay], expected, operation)
+
     def test_extension_display_updates_need_no_reply(self):
         with ExitStack() as stack:
             root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -564,6 +634,9 @@ stopThemeWatcher();
             expanded.push(ui.getToolsExpanded());
         }
         ui.notify(JSON.stringify(expanded));
+        ui.setWorkingMessage("Scanning"); ui.setWorkingVisible(false);
+        ui.setWorkingIndicator({frames: ["A", "B"], intervalMs: 100}); ui.setWorkingIndicator({frames: []});
+        ui.setWorkingMessage(); ui.setWorkingIndicator(); ui.setWorkingVisible(true);
         ui.notify(JSON.stringify([ui.theme.name, ui.getAllThemes(), ui.getTheme("dark") ?? null, ui.setTheme("light"), ui.setTheme(ui.theme)]));
         ui.notify("done");
     }});
@@ -592,6 +665,13 @@ stopThemeWatcher();
             ui.set_tools_expanded(value)
             expanded.append(ui.get_tools_expanded())
         ui.notify(json.dumps(expanded, separators=(",", ":")))
+        ui.set_working_message("Scanning")
+        ui.set_working_visible(False)
+        ui.set_working_indicator(["A", "B"], interval_ms=100)
+        ui.set_working_indicator([])
+        ui.set_working_message()
+        ui.set_working_indicator()
+        ui.set_working_visible(True)
         ui.notify(json.dumps([ui.theme.name, ui.get_all_themes(), ui.get_theme("dark"), ui.set_theme("light"), ui.set_theme(ui.theme)], separators=(",", ":")))
         ui.notify("done")
     api.register_command("display", "Update UI", update)

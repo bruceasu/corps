@@ -78,7 +78,7 @@ class RpcDialogs:
             return {"success": False, "error": "Theme switching not supported in RPC mode"}
         if fields["method"] == "getToolsExpanded":
             return False
-        if fields["method"] == "setToolsExpanded":
+        if fields["method"] in ("setToolsExpanded", "setWorkingMessage", "setWorkingVisible", "setWorkingIndicator"):
             return None
         if fields["method"] == "getEditorText":
             return ""

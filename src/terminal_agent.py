@@ -18,6 +18,7 @@ from prompt_toolkit.utils import is_dumb_terminal
 from _runtime.turn_control import TurnControl
 from extension_ui import DIALOG_METHODS, use_extension_ui
 from terminal_draft import DraftPastes, normalize_text
+from terminal_indicator import WorkingIndicator
 from terminal_tools import ToolOutputHistory
 
 
@@ -115,7 +116,8 @@ def _prompt_color(value):
 @lru_cache(maxsize=8)
 def _prompt_style(accent, muted):
     return Style.from_dict({"prompt": _prompt_color(accent), "prompt-continuation": _prompt_color(muted),
-                            "bottom-toolbar": _prompt_color(muted)})
+                            "bottom-toolbar": _prompt_color(muted), "working.frame": _prompt_color(accent),
+                            "working.message": _prompt_color(muted)})
 
 
 class TerminalExtensionView:
@@ -128,6 +130,7 @@ class TerminalExtensionView:
         self.widgets = {}
         self.panels = {placement: HSplit([]) for placement in ("aboveEditor", "belowEditor")}
         self.title_set = False
+        self.working = WorkingIndicator(self.invalidate)
         self.attach(prompt)
 
     def attach(self, prompt):
@@ -137,6 +140,8 @@ class TerminalExtensionView:
                         height=1, style="class:bottom-toolbar")
         prompt.layout.container = HSplit([
             self.tool_history.attach(prompt),
+            ConditionalContainer(Window(FormattedTextControl(self.working.render), height=1),
+                                 ~is_done & Condition(lambda: self.working.shown)),
             ConditionalContainer(above, ~is_done & Condition(lambda: bool(above.children))),
             prompt.layout.container,
             ConditionalContainer(below, ~is_done & Condition(lambda: bool(below.children))),
@@ -173,6 +178,7 @@ class TerminalExtensionView:
                 dispose()
 
     def reset(self):
+        self.working.set_active(False)
         for key in list(self.widgets):
             self.remove_widget(key)
         self.statuses.clear()
@@ -195,6 +201,15 @@ class TerminalExtensionView:
             self.prompt.output.set_title("".join(ch for ch in fields["title"] if ch.isprintable()))
             self.prompt.output.flush()
             self.title_set = True
+        elif method == "setWorkingMessage":
+            self.working.set_message(fields.get("message"))
+            return
+        elif method == "setWorkingVisible":
+            self.working.set_visible(fields["visible"])
+            return
+        elif method == "setWorkingIndicator":
+            self.working.set_indicator(fields.get("frames"), fields.get("intervalMs"))
+            return
         self.invalidate()
 
     def invalidate(self):
@@ -323,7 +338,7 @@ async def run_terminal(cli):
             return cli.tool_output_expanded
         if method == "setToolsExpanded":
             cli.set_tools_expanded(fields["expanded"])
-        elif method in ("setStatus", "setWidget", "setTitle"):
+        elif method in ("setStatus", "setWidget", "setTitle", "setWorkingMessage", "setWorkingVisible", "setWorkingIndicator"):
             view.update(fields, cli.theme)
         elif method in ("getEditorText", "pasteToEditor", "set_editor_text"):
             pending = reader is not None and not reader.done() and not prompt.app.is_done and dialog is None
@@ -389,6 +404,7 @@ async def run_terminal(cli):
         return asyncio.run_coroutine_threadsafe(handle_display(fields), loop).result()
 
     def start(text):
+        view.working.set_active(True)
         def confirm(action):
             if control.stop.is_set():
                 return False
@@ -479,6 +495,7 @@ async def run_terminal(cli):
                             control = cli._turn_control = TurnControl()
                             worker = start(text)
                 if worker is not None and worker in done:
+                    view.working.set_active(False)
                     try:
                         worker.result()
                     except Exception as error:
@@ -502,6 +519,7 @@ async def run_terminal(cli):
                         worker = cli._turn_control = None
         finally:
             closing = True
+            view.working.set_active(False)
             cli._refresh_tool_history = None
             if dialog is not None:
                 dialog.cancel()
