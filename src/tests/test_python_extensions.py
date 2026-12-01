@@ -404,6 +404,109 @@ class PythonExtensionTest(unittest.TestCase):
         self.assertEqual(turns, ["go", "draft\nli*ne"])
         self.assertEqual(answers, [None])
 
+    def test_theme_discovery_respects_trust_names_and_precedence(self):
+        home = self.resources.home
+        user_themes = home / "themes"
+        user_themes.mkdir(parents=True)
+        (user_themes / "personal.json").write_text('{"accent":"green"}')
+        project_themes = self.root / ".corps" / "themes"
+        project_themes.mkdir(parents=True)
+        (project_themes / "project.json").write_text('{"name":"personal","accent":"red"}')
+        (project_themes / "system.json").write_text('{"accent":"red"}')
+        dark = json.loads(self.resources.theme("dark").source_path.read_text(encoding="utf-8"))
+        dark["name"] = "broken"
+        dark["vars"]["violet"] = "violet"
+        (project_themes / "cycle.json").write_text(json.dumps(dark))
+        self.assertEqual(self.resources.theme("personal")["accent"], "green")
+        trusted = Resources(self.root, config_home=home, trust_project=True)
+        self.assertEqual(trusted.theme("personal")["accent"], "red")
+        self.assertEqual(trusted.all_themes(), [
+            {"name": "system", "path": None},
+            {"name": "dark", "path": str(trusted.theme("dark").source_path)},
+            {"name": "light", "path": str(trusted.theme("light").source_path)},
+            {"name": "personal", "path": str(project_themes / "project.json")}])
+        with self.assertRaisesRegex(ValueError, "Circular"):
+            trusted.read_theme(project_themes / "cycle.json")
+        with self.assertRaises(ValueError):
+            trusted.theme("../personal")
+        ui = self.resources.ui
+        self.assertEqual(ui.get_all_themes(), [])
+        self.assertIsNone(ui.get_theme("dark"))
+        self.assertEqual(ui.set_theme("dark"), {"success": False, "error": "UI not available"})
+
+    def test_terminal_theme_switch_preserves_draft_widgets_and_preferences(self):
+        from contextvars import copy_context
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.layout import Window
+        from prompt_toolkit.output import DummyOutput
+        from chat import ChatCli
+        from terminal_agent import run_terminal
+
+        ui = self.resources.ui
+        cli = ChatCli("openai", "fixture", self.root / "knowledge", session_manager=self.agent.session_manager)
+        cli.history = None
+        contexts, prompts, widgets = [], [], []
+        def capture(_):
+            ui.set_widget("watch", lambda app, palette: widgets.append(palette) or Window(height=1))
+            contexts.append(copy_context())
+        self.resources.register_command("themes", "Capture the live UI", capture)
+        cli.use_resources(self.resources)
+        original = cli._prompt_session
+        def prompt_session(pastes):
+            prompts.append(original(pastes))
+            return prompts[-1]
+        cli._prompt_session = prompt_session
+        async def until(check):
+            async def wait():
+                while not check():
+                    await asyncio.sleep(.01)
+            await asyncio.wait_for(wait(), 4)
+        async def exercise(pipe):
+            run = asyncio.create_task(run_terminal(cli))
+            try:
+                pipe.send_text("/themes\r")
+                await until(lambda: contexts and prompts[0].app.is_running)
+                prompt = prompts[0]
+                async def call(method, *args):
+                    return await asyncio.to_thread(contexts[0].run, method, *args)
+                pipe.send_text("draft\x1b[D")
+                await until(lambda: prompt.default_buffer.text == "draft" and prompt.default_buffer.cursor_position == 4)
+                self.assertEqual([item["name"] for item in await call(ui.get_all_themes)], ["system", "dark", "light"])
+                self.assertIsNone(await call(ui.get_theme, "missing"))
+                settings = self.resources.home / "settings.json"
+                settings.parent.mkdir(exist_ok=True, parents=True)
+                settings.write_text('{"existing":true}', encoding="utf-8")
+                self.assertEqual(await call(ui.set_theme, "dark"), {"success": True})
+                saved = settings.read_bytes()
+                self.assertEqual(json.loads(saved), {"existing": True, "theme": "dark"})
+                self.assertEqual(Resources(self.root).settings["theme"], "dark")
+                palette = await call(ui.get_theme, "light")
+                self.assertEqual(widgets[0].name, "dark")
+                palette["accent"] = "#123456"
+                self.assertEqual(await call(ui.set_theme, palette), {"success": True})
+                self.assertEqual(widgets[0]["accent"], "#123456")
+                self.assertEqual(prompt.app.style.get_attrs_for_style_str("class:prompt").color, "123456")
+                self.assertEqual(prompt.default_buffer.cursor_position, 4)
+                self.assertEqual(await call(ui.get_editor_text), "draft")
+                with patch("resources.os.replace", side_effect=OSError("disk full")):
+                    self.assertEqual(await call(ui.set_theme, "light"), {"success": False, "error": "disk full"})
+                self.assertEqual((await call(lambda: ui.theme))["accent"], "#123456")
+                self.assertFalse((await call(ui.set_theme, "missing"))["success"])
+                self.assertEqual(cli.theme.name, "system")
+                await call(ui.set_editor_text, "/theme light")
+                pipe.send_text("\r")
+                await until(lambda: cli.theme.name == "light")
+                self.assertEqual(settings.read_bytes(), saved)
+                pipe.send_text("/exit\r")
+                await asyncio.wait_for(run, 4)
+            finally:
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+        with patch.dict(os.environ, {"TERM": "xterm"}), create_pipe_input() as pipe, \
+                create_app_session(input=pipe, output=DummyOutput()):
+            asyncio.run(exercise(pipe))
+
     def test_sdk_tool_expansion_and_preview_lengths(self):
         from io import StringIO
         from rich.console import Console

@@ -14,6 +14,7 @@ from uuid import uuid4
 from extension_ui import ExtensionUI
 from _runtime.file_lock import file_lock
 from resource_packages import PackageStore
+from themes import builtin_theme, parse_theme
 
 
 def config_dir():
@@ -55,7 +56,6 @@ class Resources:
         self.trust_project = trust_project
         self.extra_extensions = tuple(Path(path).expanduser().resolve() for path in extensions)
         self.load_extensions = load_extensions
-        self.ui = ExtensionUI()
         self._load(package_records)
 
     def reload(self):
@@ -87,7 +87,7 @@ class Resources:
             if directory in packages and "snapshot" in packages[directory] and not directory.is_dir():
                 raise ValueError(f"Missing installed snapshot for {packages[directory]['name']}")
             if exports is not None:
-                exports["themes"] = sorted(path.stem for path in (directory / "themes").glob("*.json"))
+                exports["themes"] = sorted(theme.name for theme in self._local_themes(directory))
             settings = directory / "settings.json"
             if settings.is_file():
                 parsed = json.loads(load_text(settings))
@@ -130,6 +130,7 @@ class Resources:
                 instructions.append(load_text(path, 32768))
         self.instructions = "\n\n".join(instructions)
 
+        self.ui = ExtensionUI(self.configured_theme)
         if self.load_extensions:
             files = {path.resolve(): layer for layer in layers if layer.name != ".pi"
                      for path in sorted((layer / "extensions").glob("*.py"))}
@@ -161,37 +162,67 @@ class Resources:
         store = PackageStore(self.home)
         return [store.location(row) for row in store.records() if row["enabled"]]
 
+    def _local_themes(self, directory):
+        for path in sorted((directory / "themes").glob("*.json")):
+            try:
+                theme = self.read_theme(path)
+            except (ValueError, OSError):
+                continue
+            if theme.name != "system":
+                yield theme
+
+    def _theme_catalog(self):
+        catalog = {name: builtin_theme(name) for name in ("system", "dark", "light")}
+        for directory in self.layers:
+            catalog.update((theme.name, theme) for theme in self._local_themes(directory))
+        return catalog
+
+    def all_themes(self):
+        ordered = sorted(self._theme_catalog().values(), key=lambda t: (t.name != "system", t.name.casefold(), t.name))
+        return [{"name": t.name, "path": str(t.source_path) if t.source_path else None} for t in ordered]
+
     def theme(self, name):
-        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
-            raise ValueError("Choose a local theme name")
-        origin = next((layer / "themes" / f"{name}.json" for layer in reversed(self.layers)
-                       if (layer / "themes" / f"{name}.json").is_file()), None)
-        if origin is None:
-            raise ValueError("Theme not found")
-        return self.read_theme(origin)
+        palette = self._theme_catalog().get(name) if isinstance(name, str) else None
+        if palette is None:
+            raise ValueError(f"Theme not found: {name}")
+        return palette
+
+    def configured_theme(self):
+        name = self.settings.get("theme")
+        if name:
+            try:
+                return self.theme(name)
+            except (ValueError, OSError):
+                pass
+        return builtin_theme("system")
 
     @staticmethod
     def read_theme(origin):
-        source = json.loads(load_text(origin))
-        if not isinstance(source, dict):
-            raise ValueError(f"Expected an object in {origin.name}")
-        theme = {"accent": "cyan", "assistant": "blue"}
-        for key in theme:
-            value = source.get(key)
-            if value is not None:
-                if not isinstance(value, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}|[a-z]+(?:_[a-z]+)*", value):
-                    raise ValueError(f"Invalid theme color: {key}")
-                theme[key] = value
-        return theme
+        return parse_theme(json.loads(load_text(origin)), origin)
 
     def set_retry_enabled(self, enabled):
+        self._update_setting("retry", {"enabled": enabled}, merge=True)
+
+    def save_theme(self, name):
+        self._update_setting("theme", name)
+
+    def _update_setting(self, key, value, *, merge=False):
+        def updated(settings):
+            if not merge:
+                return value
+            previous = settings.get(key, {})
+            if not isinstance(previous, dict):
+                raise ValueError(f"Invalid {key} settings")
+            return {**previous, **value}
+
         path = self.home / "settings.json"
         self.home.mkdir(parents=True, exist_ok=True)
         with file_lock(self.home / ".settings.lock"):
+            effective = updated(self.settings)
             data = json.loads(load_text(path)) if path.exists() else {}
-            if not isinstance(data, dict) or not isinstance(data.get("retry", {}), dict):
-                raise ValueError("Invalid retry settings")
-            data.setdefault("retry", {})["enabled"] = enabled
+            if not isinstance(data, dict):
+                raise ValueError("settings.json must contain an object")
+            data[key] = updated(data)
             handle, temporary = tempfile.mkstemp(dir=self.home)
             try:
                 with os.fdopen(handle, "w", encoding="utf-8") as out:
@@ -199,9 +230,9 @@ class Resources:
                     out.flush()
                     os.fsync(out.fileno())
                 os.replace(temporary, path)
+                self.settings[key] = effective
             finally:
                 Path(temporary).unlink(missing_ok=True)
-        self.settings.setdefault("retry", {})["enabled"] = enabled
 
     def keys(self, feature, *default):
         value = self.keybindings.get(feature)

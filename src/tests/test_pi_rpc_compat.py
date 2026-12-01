@@ -490,6 +490,60 @@ console.log(JSON.stringify(output));
                 continued = draft.text_before_cursor + "!" + draft.text_after_cursor
                 self.assertEqual([draft.text, pastes.expand(draft.text), pastes.expand(continued)], expected)
 
+    def test_terminal_theme_catalog_and_palettes_match_pi(self):
+        from chat import ChatCli
+        from resources import Resources
+        from themes import parse_theme
+
+        upstream = Path(os.environ["CORPS_PI_CHECKOUT"]) / "packages/coding-agent"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = {**os.environ, "PI_OFFLINE": "1", "PI_CODING_AGENT_DIR": directory,
+                   "HOME": directory, "USERPROFILE": directory}
+            script = """
+import { getResolvedThemeColors, stopThemeWatcher } from "./src/modes/interactive/theme/theme.ts";
+import { InteractiveMode } from "./src/modes/interactive/interactive-mode.ts";
+import { InteractiveThemeController } from "./src/modes/interactive/theme/theme-controller.ts";
+import { colorToHex, parseColor } from "@earendil-works/pi-tui";
+const cases = ["#AbC", "oklch(70% 0.4 270)", "oklch(100% 0.3 150)", "okhsl(75 0% 40%)", "okhsl(200 100% 100%)"];
+let saved;
+const settingsManager = { getThemeSetting: () => saved, getTheme: () => saved, setTheme: name => { saved = name; } };
+const host = { onTerminalColorSchemeChange: () => () => {}, invalidate() {}, setTerminalColorSchemeNotifications() {} };
+const themeController = new InteractiveThemeController(host, {getSettingsManager: () => settingsManager, onChanged() {}});
+const ui = InteractiveMode.prototype.createExtensionUIContext.call({ themeController, settingsManager });
+const switches = ["dark", ui.getTheme("light"), "absent"].map(value => [ui.setTheme(value), ui.theme.name, saved]);
+console.log(JSON.stringify({
+    catalog: ui.getAllThemes().map(t => [t.name, Boolean(t.path)]),
+    palettes: ["dark", "light"].map(name => [ui.getTheme(name).appearance, getResolvedThemeColors(name)]),
+    samples: cases.map(value => [value, colorToHex(parseColor(value))]),
+    switches,
+}));
+themeController.dispose();
+stopThemeWatcher();
+"""
+            pi = subprocess.run([shutil.which("node"), "--import", (upstream / "src/experimental/source-resolver.ts").as_uri(),
+                                 "--input-type=module", "-e", script], cwd=upstream, env=env,
+                                capture_output=True, timeout=20)
+            self.assertEqual(pi.returncode, 0, pi.stderr.decode(errors="replace"))
+            expected = json.loads(pi.stdout)
+            resources = Resources(root, config_home=root)
+            cli = ChatCli("openai", "fixture", root / "knowledge", session_manager=SessionManager(root / "sessions"))
+            cli.use_resources(resources)
+            switches = []
+            for value in ("dark", resources.theme("light"), "absent"):
+                result = cli.apply_theme(value, persist=True)
+                switches.append([result, cli.theme.name, resources.settings.get("theme")])
+            self.assertEqual(switches, expected["switches"])
+            self.assertEqual([[t["name"], bool(t["path"])] for t in resources.all_themes()], expected["catalog"])
+            for name, (appearance, colors) in zip(("dark", "light"), expected["palettes"]):
+                theme = resources.theme(name)
+                self.assertEqual(theme.appearance, appearance)
+                self.assertEqual({k: v for k, v in theme.items() if k != "assistant"}, colors)
+            source = json.loads(resources.theme("dark").source_path.read_text(encoding="utf-8"))
+            for value, rgb in expected["samples"]:
+                source["colors"]["accent"] = value
+                self.assertEqual(parse_theme(source)["accent"], rgb, value)
+
     def test_extension_display_updates_need_no_reply(self):
         with ExitStack() as stack:
             root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -510,6 +564,7 @@ console.log(JSON.stringify(output));
             expanded.push(ui.getToolsExpanded());
         }
         ui.notify(JSON.stringify(expanded));
+        ui.notify(JSON.stringify([ui.theme.name, ui.getAllThemes(), ui.getTheme("dark") ?? null, ui.setTheme("light"), ui.setTheme(ui.theme)]));
         ui.notify("done");
     }});
 }""", encoding="utf-8")
@@ -537,9 +592,11 @@ console.log(JSON.stringify(output));
             ui.set_tools_expanded(value)
             expanded.append(ui.get_tools_expanded())
         ui.notify(json.dumps(expanded, separators=(",", ":")))
+        ui.notify(json.dumps([ui.theme.name, ui.get_all_themes(), ui.get_theme("dark"), ui.set_theme("light"), ui.set_theme(ui.theme)], separators=(",", ":")))
         ui.notify("done")
     api.register_command("display", "Update UI", update)
 """, encoding="utf-8")
+            unsupported = {"success": False, "error": "Theme switching not supported in RPC mode"}
             expected = [
                 {"method": "setStatus", "statusKey": "build", "statusText": "Running"},
                 {"method": "setStatus", "statusKey": "build", "statusText": ""},
@@ -554,9 +611,10 @@ console.log(JSON.stringify(output));
                 {"method": "notify", "message": "read="},
                 {"method": "set_editor_text", "text": ""},
                 {"method": "notify", "message": "[false,false,false,false]"},
+                {"method": "notify", "message": json.dumps(["dark", [], None, unsupported, unsupported], separators=(",", ":"))},
                 {"method": "notify", "message": "done"},
             ]
-            for client in self.clients(stack, root=root, extensions={"pi": pi, "corps": corps}):
+            for client in self.clients(stack, root=root, settings={"theme": "dark"}, extensions={"pi": pi, "corps": corps}):
                 client.send("prompt", message="/display")
                 ids = set()
                 for fields in expected:

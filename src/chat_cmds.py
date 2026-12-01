@@ -393,7 +393,12 @@ class ChatCliCommandsMixin:
     def _cmd_theme(self, args):
         if self.resources is None:
             raise ValueError("No local themes are available")
-        self.theme = self.resources.theme(args.strip())
+        if not args.strip():
+            print(", ".join(item["name"] for item in self.resources.all_themes()))
+            return
+        result = self.apply_theme(args.strip())
+        if not result["success"]:
+            raise ValueError(result["error"])
         print("Theme updated for this session.")
 
     def _cmd_tools(self, args):

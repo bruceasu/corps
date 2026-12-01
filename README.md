@@ -103,6 +103,10 @@ ui.set_editor_text("请检查集成测试结果")
 
 `ui.get_tools_expanded()` 读取工具输出的展开状态，`ui.set_tools_expanded(True)` 展开，传入 `False` 收起。终端默认收起，与 `/tools` 和 Ctrl+O 共用开关，快捷键可在 `keybindings.json` 中通过 `app.tools.expand` 修改。展开时，输入框上方显示当前会话分支已记录的工具结果，先显示最近一条。先按 Esc 再按 PageUp 或 PageDown 可以翻页和切换结果，输入草稿会保留。实时成功预览在收起和展开时分别最多显示 200 和 4,000 个字符。RPC 读取固定返回 `False`，设置操作不会发送消息。
 
+在交互终端输入 `/theme` 查看可用主题，输入 `/theme light` 在当前会话试用浅色。Python 扩展可用 `ui.get_all_themes()` 列出名称和来源路径，用 `ui.get_theme("dark")` 读取独立的调色盘，用 `ui.theme` 读取当前配色。内置 `system` 使用终端默认色和 ANSI 色，来源路径为 `None`。用户配置、已启用的包和受信任项目的 `themes/*.json` 也参与查找。
+
+`ui.set_theme("dark")` 成功后把名称写入用户设置。若要临时调整颜色，可修改 `ui.get_theme("dark")` 返回的调色盘，再将它传给 `ui.set_theme(palette)`。两种调用均返回含 `success` 的字典，失败时可读取 `error`。指定不存在的名称会让终端恢复为 `system`，原有偏好仍可在下次启动时使用。RPC 模式沿用 Pi 行为，主题列表为空，按名称读取返回 `None`，切换返回失败，三个操作均无需客户端应答。
+
 RPC 的 `get_commands` 返回扩展命令、提示模板和 Skills，以及从文件加载的命令来源。将 `/名称 参数` 作为 `prompt` 的 `message` 即可使用。移植进度见 [FD-161](docs/features/FD-161/FD-161_CORPS_PI_OAUTH.md)。
 
 ### 本地扩展包

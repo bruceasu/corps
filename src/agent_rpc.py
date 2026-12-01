@@ -70,6 +70,12 @@ class RpcDialogs:
         self.closed = False
 
     def request(self, fields, turn):
+        if fields["method"] == "getAllThemes":
+            return []
+        if fields["method"] in ("getTheme", "getCurrentTheme"):
+            return None
+        if fields["method"] == "setTheme":
+            return {"success": False, "error": "Theme switching not supported in RPC mode"}
         if fields["method"] == "getToolsExpanded":
             return False
         if fields["method"] == "setToolsExpanded":

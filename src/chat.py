@@ -45,6 +45,7 @@ from _runtime.mcp_runtime import mcp_manager
 from orchestrator import DPEFOrchestrator
 from session import ChatSession, SessionManager
 from knowledge import ProblemKnowledgeStore
+from themes import builtin_theme, memory_theme
 
 class CommandCompleter(Completer):
     def __init__(self, commands: Dict[str, str], session_manager: SessionManager):
@@ -230,7 +231,7 @@ class ChatCli(ChatCliCommandsMixin):
         self._builtin_commands = self.command_meta.copy()
         self.tool_output_expanded = False
         self._refresh_tool_history = None
-        self.theme = {"accent": "cyan", "assistant": "blue"}
+        self.theme = builtin_theme("system")
         if system:
             self.session.add_message("system", system)
 
@@ -351,8 +352,25 @@ class ChatCli(ChatCliCommandsMixin):
         for name, (description, _, _) in resources.skills.items():
             self.command_meta.setdefault("skill:" + name, description)
         self.show_thinking = bool(resources.settings.get("showThinking", self.show_thinking))
-        if resources.settings.get("theme"):
-            self.theme = resources.theme(resources.settings["theme"])
+        self.theme.replace(resources.configured_theme())
+
+    def apply_theme(self, value, *, persist=False):
+        try:
+            if isinstance(value, str):
+                try:
+                    selected = self.resources.theme(value) if self.resources else builtin_theme(value)
+                except (ValueError, OSError):
+                    if persist:
+                        self.theme.replace(builtin_theme("system"))
+                    raise
+                if persist and self.resources and self.resources.settings.get("theme") != value:
+                    self.resources.save_theme(value)
+            else:
+                selected = memory_theme(value)
+            self.theme.replace(selected)
+            return {"success": True}
+        except (ValueError, OSError) as error:
+            return {"success": False, "error": str(error)}
 
     def _resource_prompt(self, text):
         if self.resources is None or not text.startswith("/") or not text[1:].strip():

@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from themes import builtin_theme
 
 
 _display = ContextVar("corps_extension_display", default=None)
@@ -18,6 +19,9 @@ def use_extension_ui(display):
 
 
 class ExtensionUI:
+    def __init__(self, configured_theme=None):
+        self._configured_theme = configured_theme
+
     @property
     def available(self):
         return _display.get() is not None
@@ -96,6 +100,22 @@ class ExtensionUI:
 
     def get_tools_expanded(self) -> bool:
         return self._request("getToolsExpanded", {}) is True
+
+    def get_all_themes(self):
+        return self._request("getAllThemes", {}) or []
+
+    @property
+    def theme(self):
+        current = self._request("getCurrentTheme", {})
+        if current is not None:
+            return current
+        return self._configured_theme() if self._configured_theme else builtin_theme("system")
+
+    def get_theme(self, name: str):
+        return self._request("getTheme", {"name": name})
+
+    def set_theme(self, theme_or_name):
+        return self._request("setTheme", {"theme": theme_or_name}) or {"success": False, "error": "UI not available"}
 
     def set_tools_expanded(self, expanded: bool):
         if not isinstance(expanded, bool):

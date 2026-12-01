@@ -1,6 +1,7 @@
 """Keep terminal input live while one worker advances the conversation."""
 
 import asyncio
+from functools import lru_cache
 from math import ceil
 from threading import get_ident
 
@@ -11,6 +12,7 @@ from prompt_toolkit.filters import Condition, is_done
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import ConditionalContainer, FormattedTextControl, HSplit, Window, to_container
 from prompt_toolkit.patch_stdout import patch_stdout
+from prompt_toolkit.styles import DynamicStyle, Style
 from prompt_toolkit.utils import is_dumb_terminal
 
 from _runtime.turn_control import TurnControl
@@ -94,9 +96,32 @@ async def _read_until_cancelled(read, cancelled):
         await asyncio.gather(task, return_exceptions=True)
 
 
+def _prompt_color(value):
+    try:
+        from rich.color import Color, ColorType
+    except ImportError:
+        return value if value.startswith("#") else "default"
+    color = Color.parse(value)
+    if color.is_default:
+        return "default"
+    if color.type == ColorType.STANDARD:
+        return ("ansiblack", "ansired", "ansigreen", "ansiyellow", "ansiblue", "ansimagenta",
+                "ansicyan", "ansiwhite", "ansibrightblack", "ansibrightred", "ansibrightgreen",
+                "ansibrightyellow", "ansibrightblue", "ansibrightmagenta", "ansibrightcyan",
+                "ansibrightwhite")[color.number]
+    return color.get_truecolor().hex
+
+
+@lru_cache(maxsize=8)
+def _prompt_style(accent, muted):
+    return Style.from_dict({"prompt": _prompt_color(accent), "prompt-continuation": _prompt_color(muted),
+                            "bottom-toolbar": _prompt_color(muted)})
+
+
 class TerminalExtensionView:
     def __init__(self, prompt, cli):
         self.prompt = prompt
+        self.theme = cli.theme
         self.tool_history = ToolOutputHistory(cli)
         self.dialog_app = None
         self.statuses = {}
@@ -106,6 +131,7 @@ class TerminalExtensionView:
         self.attach(prompt)
 
     def attach(self, prompt):
+        prompt.style = DynamicStyle(lambda: _prompt_style(self.theme["accent"], self.theme.get("muted", self.theme["accent"])))
         above, below = self.panels["aboveEditor"], self.panels["belowEditor"]
         status = Window(FormattedTextControl(lambda: " ".join(self.statuses[k] for k in sorted(self.statuses))),
                         height=1, style="class:bottom-toolbar")
@@ -280,6 +306,19 @@ async def run_terminal(cli):
         if closing or (control is not None and control.stop.is_set()):
             return
         method = fields["method"]
+        if method == "getAllThemes":
+            return cli.resources.all_themes() if cli.resources else []
+        if method == "getCurrentTheme":
+            return cli.theme.copy()
+        if method == "getTheme":
+            try:
+                return cli.resources.theme(fields["name"]) if cli.resources else None
+            except (ValueError, OSError):
+                return None
+        if method == "setTheme":
+            result = cli.apply_theme(fields["theme"], persist=True)
+            view.invalidate()
+            return result
         if method == "getToolsExpanded":
             return cli.tool_output_expanded
         if method == "setToolsExpanded":
