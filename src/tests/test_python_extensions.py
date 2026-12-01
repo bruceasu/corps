@@ -425,8 +425,8 @@ class PythonExtensionTest(unittest.TestCase):
             def clear_title(self):
                 titles.append(None)
         original = cli._prompt_session
-        def prompt_session():
-            prompt = original()
+        def prompt_session(pastes):
+            prompt = original(pastes)
             prompts.append(prompt)
             return prompt
         cli._prompt_session = prompt_session
@@ -443,6 +443,7 @@ class PythonExtensionTest(unittest.TestCase):
             ui.set_status("a", "  FIRST\r\nphase  ")
             ui.set_title("Panel")
             ui.set_editor_text("start")
+            self.assertEqual(ui.get_editor_text(), "start")
         self.resources.register_command("panel", "Open panel", panel)
 
         def turn(text, control, confirm):
@@ -486,6 +487,8 @@ class PythonExtensionTest(unittest.TestCase):
                     ui.set_widget("notes")
                     ui.set_status("a")
                     ui.set_editor_text("after\r\n\tmodal")
+                    ui.paste_to_editor("!")
+                    self.assertEqual(ui.get_editor_text(), "after\n    modal!")
                 await asyncio.to_thread(contexts[0].run, replace)
                 pipe.send_text("reply\r")
                 await until(lambda: "MOVED" in screen() and "modal" in screen() and cli._turn_control is None)
@@ -495,7 +498,7 @@ class PythonExtensionTest(unittest.TestCase):
                 self.assertNotIn("ROW00", screen())
                 self.assertEqual(disposed, ["CUSTOM"])
                 old = prompts[-1].default_buffer.document
-                self.assertEqual((old.text, old.cursor_position), ("after\n    modal", len("after\n    modal")))
+                self.assertEqual((old.text, old.cursor_position), ("after\n    modal!", len("after\n    modal!")))
                 await asyncio.to_thread(contexts[0].run, ui.set_editor_text, "")
                 self.assertEqual(prompts[-1].default_buffer.text, "")
                 self.assertEqual(turns, ["start!"])
@@ -515,6 +518,92 @@ class PythonExtensionTest(unittest.TestCase):
                 await asyncio.gather(run, return_exceptions=True)
         with patch.dict(os.environ, {"TERM": "xterm"}), create_pipe_input() as pipe, \
                 create_app_session(input=pipe, output=Output()):
+            asyncio.run(exercise(pipe))
+
+    def test_replacing_a_draft_retires_markers_and_preserves_undo(self):
+        from prompt_toolkit.buffer import Buffer
+        from prompt_toolkit.document import Document
+        from terminal_draft import DraftPastes
+
+        pastes = DraftPastes()
+        body = "x" * 1001
+        buffer = Buffer(document=Document("LR", 1))
+        buffer.document = pastes.paste(buffer.document, body)
+        marker = buffer.document.text_before_cursor[1:]
+        buffer.save_to_undo_stack()
+        buffer.insert_text("!")
+        pastes.clear(buffer)
+        buffer.save_to_undo_stack()
+        buffer.document = Document(marker)
+        self.assertEqual(pastes.expand(buffer.text), marker)
+        buffer.undo()
+        self.assertEqual(buffer.text, "L" + body + "!R")
+        buffer.undo()
+        self.assertEqual(buffer.text, "L" + body + "R")
+        buffer.redo()
+        self.assertEqual(buffer.cursor_position, len(body) + 2)
+
+    def test_folded_paste_is_editable_and_enters_history_as_full_text(self):
+        from contextvars import copy_context
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.history import InMemoryHistory
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from chat import ChatCli
+        from terminal_agent import run_terminal
+
+        cli = ChatCli("openai", "fixture", self.root / "knowledge", session_manager=self.agent.session_manager)
+        cli.history = InMemoryHistory()
+        cli.use_resources(self.resources)
+        ui = self.resources.ui
+        contents = "\n".join(str(n) for n in range(12))
+        marker = "[paste #1 +12 lines]"
+        contexts, turns, prompts = [], [], []
+        def prepare(_):
+            contexts.append(copy_context())
+            ui.set_editor_text("LR")
+        self.resources.register_command("prepare", "Prepare draft", prepare)
+        cli._complete_turn = lambda text, *_: turns.append(text)
+        original = cli._prompt_session
+        def session(pastes):
+            prompt = original(pastes)
+            prompts.append(prompt)
+            return prompt
+        cli._prompt_session = session
+        async def until(condition):
+            async def wait():
+                while not condition():
+                    await asyncio.sleep(0.01)
+            await asyncio.wait_for(wait(), 4)
+
+        async def exercise(pipe):
+            run = asyncio.create_task(run_terminal(cli))
+            try:
+                pipe.send_text("/prepare\r")
+                await until(lambda: prompts and prompts[0].default_buffer.text == "LR")
+                buffer = prompts[0].default_buffer
+                pipe.send_text("\x1b[D")
+                await until(lambda: buffer.cursor_position == 1)
+                await asyncio.to_thread(contexts[0].run, ui.paste_to_editor, contents)
+                self.assertEqual(buffer.text, "L" + marker + "R")
+                self.assertEqual(await asyncio.to_thread(contexts[0].run, ui.get_editor_text), "L" + contents + "R")
+                pipe.send_text("\x7f")
+                await until(lambda: buffer.text == "LR")
+                pipe.send_text("\x1b[200~" + contents + "\x1b[201~!\r")
+                await until(lambda: turns)
+                self.assertEqual(turns, ["L" + contents + "!R"])
+                self.assertIn(turns[0], cli.history.get_strings())
+                self.assertEqual(await asyncio.to_thread(contexts[0].run, ui.get_editor_text), "")
+                await until(lambda: cli._turn_control is None and prompts[0].app.is_running)
+                pipe.send_text("/exit\r")
+                await asyncio.wait_for(run, 3)
+            finally:
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+        self.assertEqual(ui.get_editor_text(), "")
+        ui.paste_to_editor("no display")
+        with patch.dict(os.environ, {"TERM": "xterm"}), create_pipe_input() as pipe, \
+                create_app_session(input=pipe, output=DummyOutput()):
             asyncio.run(exercise(pipe))
 
     def test_terminal_extension_editor_reads_back_external_changes_before_submit(self):

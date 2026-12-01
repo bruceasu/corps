@@ -70,10 +70,14 @@ class RpcDialogs:
         self.closed = False
 
     def request(self, fields, turn):
+        if fields["method"] == "getEditorText":
+            return ""
         if "widgetFactory" in fields:
             return None
         dialog_id = str(uuid4())
         fields = fields.copy()
+        if fields["method"] == "pasteToEditor":
+            fields["method"] = "set_editor_text"
         signal = fields.pop("signal", None)
         reply = Future() if fields["method"] in DIALOG_METHODS else None
         try:

@@ -1,7 +1,7 @@
 # FD-161: corps 补齐 pi 的 OAuth、包生态与协议兼容
 
 **Status:** In Progress
-**Revision:** 13
+**Revision:** 14
 **Priority:** Medium
 **Evidence policy:** Markdown
 **Review policy:** Independent
@@ -19,6 +19,8 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 
 ## Verification
 
+- Revision 14 在 Windows 运行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli`，81 项通过。最终版本另跑四项草稿、撤销及对话框回归通过，七个变更的 Python 文件通过内存编译。
+- 将相同的十组输入送入 Pi 1.0.2 实际 Editor 和 Python 草稿实现，逐项核对显示文字、展开全文及游标处继续输入的结果，覆盖路径前空格、换行、控制字符、行数和 UTF-16 长度边界。两个 RPC 进程均在粘贴后发送原文、读取返回空字符串，客户端无需回覆。Python 终端用键盘输入管道验证长粘贴在游标处插入、整块删除、提交和历史保留全文，另验证替换后的撤销和对话框期间访问主草稿。实体终端键盘、输入法及 Linux/macOS 显示仍待验收。
 - Revision 13 在 Windows 执行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli`，78 项通过。五个变更的 Python 文件通过内存编译。同一客户端驱动隔离的 Pi 1.0.2 和 corps RPC 进程，逐项比对四种显示更新的消息、顺序和唯一 ID，覆盖省略字段、空值、原始多行文本和跳过组件工厂。客户端不回复显示请求，两端均能继续处理下一条命令。
 - 终端验收通过键盘输入管道读取 prompt_toolkit 实际渲染的画面，核对状态顺序、组件上下位置、十条截断、替换时释放自定义组件、重新加载后清除显示，以及对话框期间改写多行草稿后由用户提交。标题核对到终端输出接口，实体终端的窗口标题和 Linux/macOS 显示仍待实机验收。
 - Revision 12 最终回归执行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli`，76 项全部通过。6 个变更的 Python 文件通过内存编译。
@@ -41,7 +43,8 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 
 ## 当前进度
 
-- 1.1、1.3 扩展可以按名称更新状态和组件，设置终端标题，以及改写主输入框草稿。文本组件支持上下布局和移除，交互终端还支持返回 prompt_toolkit 组件的 Python 工厂。扩展对话框打开时仍可更新主草稿。按 Pi 1.0.2 的 27 个公开扩展 UI 方法计，目前已有 9 个 Python 对应入口。下一步移植读取草稿和在游标处粘贴，并核对终端及 RPC 各自的行为。
+- 1.1、1.3 扩展可读取主草稿全文并在游标处粘贴。终端折叠长文本，RPC 读取返回空字符串，粘贴复用既有消息。按 Pi 1.0.2 的 27 个公开扩展 UI 方法计，目前已有 11 个 Python 对应入口。下一步移植读取和设置工具输出展开状态。
+- 1.1、1.3 扩展可以按名称更新状态和组件，设置终端标题，以及改写主输入框草稿。文本组件支持上下布局和移除，交互终端还支持返回 prompt_toolkit 组件的 Python 工厂。扩展对话框打开时仍可更新主草稿。
 - 1.1、1.3 已对照扩展对话框的键盘操作、RPC 请求字段、取消值和超时。Python 终端进入对话框前交出主输入框的键盘读取权，返回后恢复草稿和游标。确认框沿用 corps 的默认 No，Pi 默认选中 Yes。真实终端对 Shift+Enter 的编码取决于宿主，Ctrl+J 也可换行。
 
 - 1.3 已对照队列更新、会话改名、有效推理级别变化、手动压缩和自动压缩的 RPC 通知。每条排队消息开始前按次序更新两个队列。模型回复报告的用量达到阈值时，在当前回合结束后压缩。corps 同时保留发送请求前的本地长度检查，过长输入可先触发压缩。压缩失败会保留原分支。手动取消在进行中的模型调用到达取消检查点后生效。真实供应商的网络取消延迟待验收。接下来继续核对终端与扩展 UI 的交互及取消行为。

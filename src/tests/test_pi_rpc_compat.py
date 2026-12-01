@@ -452,6 +452,44 @@ def setup(api):
                 self.assertEqual(result["method"], "notify")
                 self.assertEqual(json.loads(result["message"]), [True, "two", "", "草稿", "new\ntext", None, None, None, False])
 
+    def test_pasted_drafts_match_pi_editor(self):
+        from prompt_toolkit.document import Document
+        from terminal_draft import DraftPastes
+
+        cases = [
+            ("AB", 1, "/tmp/test"), ("草B", 1, "/tmp"), ("AZ", 1, "x\r\n\t\x00y\rz"),
+            ("A", 1, "\x1b[106;5uX\x1b[73;5uY"), ("B", 0, ""), ("left\n", 0, ".path"),
+            ("", 0, "\n".join(["x"] * 10)), ("LR", 1, "\n".join(["x"] * 11)),
+            ("", 0, "a" * 1000), ("XY", 1, "😀" * 500 + "x"),
+        ]
+        upstream = Path(os.environ["CORPS_PI_CHECKOUT"]) / "packages/tui"
+        script = r"""
+import {readFileSync} from "node:fs";
+import {Editor, ProcessTerminal, TuiMainScreen} from "./src/index.ts";
+import {defaultEditorTheme} from "./test/test-themes.ts";
+const output = JSON.parse(readFileSync(0, "utf8")).map(([initial, left, paste]) => {
+    const editor = new Editor(new TuiMainScreen(new ProcessTerminal()), defaultEditorTheme);
+    editor.setText(initial);
+    for (let i = 0; i < left; i++) editor.handleInput("\x1b[D");
+    editor.handleInput("\x1b[200~" + paste + "\x1b[201~");
+    const result = [editor.getText(), editor.getExpandedText()];
+    editor.handleInput("!");
+    result.push(editor.getExpandedText());
+    return result;
+});
+console.log(JSON.stringify(output));
+"""
+        loader = upstream.parent / "coding-agent/src/experimental/source-resolver.ts"
+        pi = subprocess.run([shutil.which("node"), "--import", loader.as_uri(), "--input-type=module", "-e", script],
+                            input=json.dumps(cases).encode(), capture_output=True, cwd=upstream, timeout=15)
+        self.assertEqual(pi.returncode, 0, pi.stderr.decode(errors="replace"))
+        for (initial, left, text), expected in zip(cases, json.loads(pi.stdout), strict=True):
+            with self.subTest(initial=initial, length=len(text)):
+                pastes = DraftPastes()
+                draft = pastes.paste(Document(initial, len(initial) - left), text)
+                continued = draft.text_before_cursor + "!" + draft.text_after_cursor
+                self.assertEqual([draft.text, pastes.expand(draft.text), pastes.expand(continued)], expected)
+
     def test_extension_display_updates_need_no_reply(self):
         with ExitStack() as stack:
             root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -463,6 +501,9 @@ def setup(api):
         ui.setWidget("notes", () => { throw Error("RPC invoked a widget factory"); });
         ui.setWidget("notes", undefined, {placement: "aboveEditor"});
         ui.setTitle("窗口"); ui.setEditorText("草稿\\r\\n\\tend"); ui.setEditorText("");
+        ui.pasteToEditor("raw\\r\\n\\ttext");
+        ui.notify("read=" + ui.getEditorText());
+        ui.pasteToEditor("");
         ui.notify("done");
     }});
 }""", encoding="utf-8")
@@ -481,6 +522,9 @@ def setup(api):
         ui.set_title("窗口")
         ui.set_editor_text("草稿\\r\\n\\tend")
         ui.set_editor_text("")
+        ui.paste_to_editor("raw\\r\\n\\ttext")
+        ui.notify("read=" + ui.get_editor_text())
+        ui.paste_to_editor("")
         ui.notify("done")
     api.register_command("display", "Update UI", update)
 """, encoding="utf-8")
@@ -493,6 +537,9 @@ def setup(api):
                 {"method": "setWidget", "widgetKey": "notes", "widgetPlacement": "aboveEditor"},
                 {"method": "setTitle", "title": "窗口"},
                 {"method": "set_editor_text", "text": "草稿\r\n\tend"},
+                {"method": "set_editor_text", "text": ""},
+                {"method": "set_editor_text", "text": "raw\r\n\ttext"},
+                {"method": "notify", "message": "read="},
                 {"method": "set_editor_text", "text": ""},
                 {"method": "notify", "message": "done"},
             ]

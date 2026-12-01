@@ -15,6 +15,7 @@ from prompt_toolkit.utils import is_dumb_terminal
 
 from _runtime.turn_control import TurnControl
 from extension_ui import DIALOG_METHODS, use_extension_ui
+from terminal_draft import DraftPastes, normalize_text
 
 
 def _dialog_choices(keys, options, confirm):
@@ -244,7 +245,8 @@ async def terminal_dialog(fields, *, stopped=None, view=None):
 
 
 async def run_terminal(cli):
-    prompt = cli._prompt_session()
+    pastes = DraftPastes()
+    prompt = cli._prompt_session(pastes)
     view = TerminalExtensionView(prompt)
     loop = asyncio.get_running_loop()
     loop_thread = get_ident()
@@ -273,19 +275,37 @@ async def run_terminal(cli):
         method = fields["method"]
         if method in ("setStatus", "setWidget", "setTitle"):
             view.update(fields, cli.theme)
-        elif method == "set_editor_text":
-            text = fields["text"].replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
-            if reader is not None and not reader.done() and dialog is None:
-                if reading_chat:
-                    buffer = prompt.default_buffer
+        elif method in ("getEditorText", "pasteToEditor", "set_editor_text"):
+            pending = reader is not None and not reader.done() and not prompt.app.is_done and dialog is None
+            buffer = prompt.default_buffer if pending and reading_chat else None
+            if buffer is not None:
+                if method != "getEditorText":
                     buffer.cancel_completion()
-                    if buffer.text != text:
-                        buffer.save_to_undo_stack()
-                    buffer.document = Document(text, len(text))
-                else:
-                    reader_draft = text
+                draft = buffer.document
             else:
-                resume_draft = text
+                draft = reader_draft if pending else resume_draft
+                if draft is None:
+                    draft = cli._next_draft
+                    pastes.clear()
+                if isinstance(draft, str):
+                    draft = Document(draft)
+            if method == "getEditorText":
+                return pastes.expand(draft.text)
+            if method == "pasteToEditor":
+                updated = pastes.paste(draft, fields["text"])
+            else:
+                pastes.clear(buffer)
+                updated = Document(normalize_text(fields["text"]))
+            if buffer is not None:
+                if buffer.text != updated.text:
+                    buffer.save_to_undo_stack()
+                buffer.document = updated
+            elif pending:
+                reader_draft = updated
+            else:
+                if resume_draft is None:
+                    cli._next_draft = ""
+                resume_draft = updated
         elif method == "notify":
             print(fields["message"], flush=True)
 
@@ -301,8 +321,9 @@ async def run_terminal(cli):
                 if reader is not None and not reader.done():
                     # A suspended prompt can still flush pending Escape keys on Windows.
                     # Finish its input task before giving the same keyboard to the dialog.
-                    resume_draft = prompt.default_buffer.document if reading_chat else reader_draft
-                    reader.cancel()
+                    if not prompt.app.is_done:
+                        resume_draft = prompt.default_buffer.document if reading_chat else reader_draft
+                        reader.cancel()
                     await asyncio.gather(reader, return_exceptions=True)
                 return await terminal_dialog(fields, stopped=control.stop.is_set if control else None, view=view)
             except asyncio.CancelledError:
@@ -342,6 +363,7 @@ async def run_terminal(cli):
                     if resume_draft is not None:
                         reader_draft, resume_draft = resume_draft, None
                     else:
+                        pastes.clear()
                         reader_draft, cli._next_draft = cli._next_draft, ""
                     reader = asyncio.create_task(read_chat())
                 pending = {reader} if worker is None else {reader, worker}
@@ -396,7 +418,7 @@ async def run_terminal(cli):
                                     break
                                 if reload_resources:
                                     view.reset()
-                                    prompt = cli._prompt_session()
+                                    prompt = cli._prompt_session(pastes)
                                     view = TerminalExtensionView(prompt)
                             except Exception as error:
                                 print(f"Error: {error}")
@@ -416,10 +438,11 @@ async def run_terminal(cli):
                         drafts = control.recover()
                         if drafts:
                             if reader is not None and not reader.done():
-                                text = prompt.app.current_buffer.text
+                                text = pastes.expand(prompt.default_buffer.text)
                                 cli._next_draft = "\n\n".join([*drafts, *([text] if text else [])])
                                 reader.cancel()
                                 await asyncio.gather(reader, return_exceptions=True)
+                                pastes.clear()
                                 reader = None
                             else:
                                 cli._next_draft = "\n\n".join([*drafts, cli._next_draft]).strip()

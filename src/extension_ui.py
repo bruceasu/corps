@@ -86,3 +86,10 @@ class ExtensionUI:
 
     def set_editor_text(self, text: str):
         self._request("set_editor_text", {"text": text})
+
+    def get_editor_text(self) -> str:
+        value = self._request("getEditorText", {})
+        return value if isinstance(value, str) else ""
+
+    def paste_to_editor(self, text: str):
+        self._request("pasteToEditor", {"text": text})

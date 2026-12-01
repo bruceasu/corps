@@ -369,11 +369,18 @@ class ChatCli(ChatCliCommandsMixin):
         prompt = self._build_prompt_label()
         return self._read_multiline_prompt(input, prompt)
 
-    def _prompt_session(self):
-        return PromptSession(multiline=True, key_bindings=self._build_prompt_key_bindings(),
+    def _prompt_session(self, pastes):
+        prompt = PromptSession(multiline=True, key_bindings=self._build_prompt_key_bindings(pastes),
             completer=FuzzyCompleter(CommandCompleter(self.command_meta, self.session_manager)),
             complete_while_typing=True, history=self.history, complete_style=CompleteStyle.MULTI_COLUMN,
             reserve_space_for_menu=6)
+        accept = prompt.default_buffer.accept_handler
+        def submit(buffer):
+            # PromptSession takes both the submitted text and its history entry from this buffer.
+            buffer.document = pastes.expanded_document(buffer.document)
+            return accept(buffer)
+        prompt.default_buffer.accept_handler = submit
+        return prompt
 
     def _build_prompt_label(self) -> str:
         return f"{self.session.name} > [{self._build_prompt_hint()}] \n"
@@ -384,10 +391,11 @@ class ChatCli(ChatCliCommandsMixin):
         paste = "Alt+V" if os.name == "nt" else "Ctrl+V"
         return f"Enter 发送 · Ctrl+J 换行 · {paste} 粘贴图片 · Alt+Q 退出"
 
-    def _build_prompt_key_bindings(self):
+    def _build_prompt_key_bindings(self, pastes):
         from terminal_agent import bind_editor_newlines, edit_in_external_editor
         key_bindings = KeyBindings()
         bind_editor_newlines(key_bindings)
+        pastes.bind_keys(key_bindings)
         resources = getattr(self, "resources", None)
         keys = resources.keys if resources is not None else lambda feature, *default: default
 
@@ -410,7 +418,7 @@ class ChatCli(ChatCliCommandsMixin):
         @key_bindings.add("c-q")
         def _(event):
             if self._turn_control is not None and event.current_buffer.text.strip():
-                event.app.exit(result="/follow " + event.current_buffer.text)
+                event.app.exit(result="/follow " + pastes.expand(event.current_buffer.text))
 
         @key_bindings.add("escape", "up")
         def _(event):
@@ -422,7 +430,7 @@ class ChatCli(ChatCliCommandsMixin):
         @key_bindings.add(*keys("app.interrupt", "escape"))
         def _(event):
             if self._turn_control is not None:
-                self._next_draft = event.current_buffer.text
+                self._next_draft = pastes.expand(event.current_buffer.text)
                 event.app.exit(result="/abort")
 
         @key_bindings.add("escape", "escape")
@@ -439,7 +447,10 @@ class ChatCli(ChatCliCommandsMixin):
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                     print(f"Clipboard: {error}")
 
-        key_bindings.add("c-g")(edit_in_external_editor)
+        @key_bindings.add("c-g")
+        async def external_editor(event):
+            pastes.clear(event.current_buffer)
+            await edit_in_external_editor(event)
 
         @key_bindings.add("escape", "s")
         def _(event):

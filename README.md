@@ -99,6 +99,8 @@ ui.set_editor_text("请检查集成测试结果")
 
 草稿可继续编辑，按 Enter 后发送。`set_status("build")`、`set_widget("checks")` 分别移除对应内容。同名组件会替换旧组件，默认在输入框上方，终端每个文本组件最多显示十条及截断提示。终端也接受 Python 工厂 `factory(app, theme)`，返回 prompt_toolkit 组件，组件可用 `dispose()` 释放资源。RPC 支持文本组件，客户端收到 `setStatus`、`setWidget`、`setTitle`、`set_editor_text` 或 `notify` 后可直接处理，无需回复。
 
+交互终端中，`ui.paste_to_editor(text)` 在主草稿的游标处插入文本。超过 10 行或 1,000 个 UTF-16 码元的粘贴内容会折叠显示。`ui.get_editor_text()` 读回完整草稿，提交和输入历史也使用全文。扩展对话框打开期间，这两个方法仍操作主草稿。RPC 沿用 Pi 的约定，读取返回 `""`，粘贴发送 `set_editor_text`，由客户端替换编辑区内容。
+
 RPC 的 `get_commands` 返回扩展命令、提示模板和 Skills，以及从文件加载的命令来源。将 `/名称 参数` 作为 `prompt` 的 `message` 即可使用。移植进度见 [FD-161](docs/features/FD-161/FD-161_CORPS_PI_OAUTH.md)。
 
 ### 本地扩展包
