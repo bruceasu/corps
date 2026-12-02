@@ -237,10 +237,12 @@ def main():
         with redirect_stdout(sys.stderr):
             try:
                 from _runtime.mcp_runtime import mcp_manager
+                from resources import config_dir
                 mcp_manager.initialize_from_env()
+                mcp_manager.load_config(config_dir(), Path.cwd() if args.trust_project else None)
                 mcp_manager.connect_all()
-            except Exception:
-                pass
+            except Exception as error:
+                print(f"MCP initialization failed ({type(error).__name__})", file=sys.stderr)
 
     if args.mode in {None, "chat"}:
         args.prompt = " ".join(getattr(args, "prompt", [])).strip()

@@ -1,7 +1,7 @@
 # FD-161: corps 补齐 pi 的 OAuth、包生态与协议兼容
 
 **Status:** In Progress
-**Revision:** 25
+**Revision:** 26
 **Priority:** Medium
 **Evidence policy:** Markdown
 **Review policy:** Independent
@@ -19,6 +19,8 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 
 ## Verification
 
+- Revision 26 执行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli test_resource_packages test_github_mcp`。89 项通过，28 项需要 Pi 临时副本的用例跳过。五个变更的 Python 文件通过内存编译。真实 MCP 服务器握手、模型服务调用、上游进程对照、Linux 和 macOS 尚待实测。
+- Revision 26 对照 Pi 1.0.2 的本地模型及 MCP 配置文档和加载源码。离线用例验证两种环境变量引用、凭据不出现在模型列表、未信任项目隔离、同名 stdio 配置覆盖、停用与重新启用、旧环境变量配置回退，以及错误诊断不输出配置值。使用显式配置目录时不要求可用的系统家目录。
 - Revision 25 对照 Pi 1.0.2 的项目资源冲突用例以及设置对象合并逻辑。Windows 用用户目录、安装包、`.pi` 和 `.corps` 同时验证设置继承、数组和空值覆盖、Skill 和提示模板的内容与来源。项目未经信任时采用已启用资源包。无效设置使重载失败并保留原资源，删除覆盖后回退至低优先级来源。
 - Revision 25 执行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli test_resource_packages`，82 项通过，28 项需要 Pi 临时副本的用例跳过。两个变更的 Python 文件通过内存编译。上游进程对照、Linux 和 macOS 尚待实测。
 - Revision 24 对照 Pi 1.0.2 的 `loadProjectContextFiles`、资源加载用例和 CLI 参数。Windows 测试覆盖嵌套 worktree 同名去重、异名继承、缺失指令和无效 Git 元数据的回退。通过两个真实 corps CLI 进程在根命令及 `chat` 子命令验证禁用选项。重载后仍保留受信任层的系统提示。
@@ -70,6 +72,8 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 - %% NEEDS_INPUT: 真实 OAuth 和模型协议验收依赖目标服务的测试账号和调用授权。先完成不依赖真实凭据的协议与本地实现。
 
 ## 当前进度
+
+- 1.4 对照用户级 `models.json` 及 MCP 配置。自定义 OpenAI 兼容模型支持 Pi 的两种环境变量引用。MCP 支持用户和受信任项目的 stdio `mcp.json`，覆盖按服务器记录进行，且能停用或重新启用上一层定义。HTTP MCP、MCP OAuth 以及 Pi 的其他模型 API 和内置模型覆盖字段仍有差异。
 
 - 1.4 对照 Pi 的同名 Skill、提示模板和设置合并规则。项目资源仍优先于用户资源，沿用 corps 已启用资源包及受信任的 `.pi`、`.corps` 层。嵌套设置改为按字段递归合并。Pi 对 `defaultTools` 的特殊合并属于内置工具配置的后续对照。
 

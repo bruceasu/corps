@@ -4,6 +4,8 @@ import os
 import json
 import asyncio
 import threading
+import re
+import sys
 from typing import Any, Dict, List, Optional
 from pathlib import Path
 
@@ -13,6 +15,23 @@ try:
     _MCP_AVAILABLE = True
 except ImportError:
     _MCP_AVAILABLE = False
+
+
+def _stdio_parameters(entry, directory):
+    if set(entry) - {"command", "args", "env", "cwd", "enabled", "description"}:
+        raise ValueError("Unsupported MCP config fields")
+    command = entry.get("command")
+    args = entry.get("args", [])
+    env = entry.get("env")
+    cwd = entry.get("cwd")
+    if (not isinstance(command, str) or not command.strip()
+            or not isinstance(args, list) or not all(isinstance(arg, str) for arg in args)
+            or env is not None and (not isinstance(env, dict) or not all(isinstance(v, str) for v in env.values()))
+            or cwd is not None and (not isinstance(cwd, str) or not cwd.strip())):
+        raise ValueError("Invalid MCP stdio parameters")
+    return StdioServerParameters(command=command, args=args, env=env,
+                                 cwd=str((directory / cwd).resolve()) if cwd else None)
+
 
 class MCPManager:
     """Manages multiple MCP server connections and handles sync-to-async bridging."""
@@ -65,7 +84,51 @@ class MCPManager:
                             env=env
                         )
                 except Exception as e:
-                    print(f"Error parsing MCP server config for {server_name}: {e}")
+                    print(f"Error parsing MCP environment config ({type(e).__name__})", file=sys.stderr)
+
+    def load_config(self, agent_dir: Path, project: Path | None = None):
+        """Load stdio entries without connecting. Trusted project entries replace by name."""
+        if not _MCP_AVAILABLE:
+            return
+        from resources import load_text
+
+        paths = [agent_dir / "mcp.json"]
+        if project is not None:
+            paths.extend(project / directory / "mcp.json" for directory in (".pi", ".corps"))
+        disabled = {}
+        for path in paths:
+            try:
+                config = json.loads(load_text(path))
+                servers = config.get("mcpServers", {}) if isinstance(config, dict) else None
+                if not isinstance(servers, dict):
+                    raise ValueError
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                print(f"{path}: expected a JSON object with an mcpServers object", file=sys.stderr)
+                continue
+            for name, entry in servers.items():
+                if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                    print(f"{path}: invalid MCP server name", file=sys.stderr)
+                    continue
+                key = name.lower()
+                previous = self.server_params.get(key) or disabled.get(key)
+                try:
+                    if not isinstance(entry, dict) or type(entry.get("enabled", True)) is not bool:
+                        raise ValueError
+                    base = agent_dir if path.parent == agent_dir else project
+                    params = previous if entry.keys() == {"enabled"} else _stdio_parameters(entry, base)
+                    if params is None:
+                        raise ValueError
+                except (OSError, ValueError, RuntimeError):
+                    print(f"{path}: invalid or unsupported stdio server {name}", file=sys.stderr)
+                    continue
+                if entry.get("enabled", True):
+                    self.server_params[key] = params
+                    disabled.pop(key, None)
+                else:
+                    disabled[key] = params
+                    self.server_params.pop(key, None)
 
     async def _connect_server(self, name: str, params: StdioServerParameters):
         async with stdio_client(params) as (read, write):
@@ -80,7 +143,7 @@ class MCPManager:
 
     def connect_all(self):
         """Attempts to connect to all configured servers."""
-        if not _MCP_AVAILABLE:
+        if not _MCP_AVAILABLE or not self.server_params:
             return
 
         self.ensure_loop()
@@ -102,8 +165,8 @@ class MCPManager:
                             await asyncio.sleep(0.5)
                     finally:
                         self.sessions.pop(name, None)
-        except Exception as e:
-            print(f"MCP Server '{name}' connection error: {e}")
+        except Exception as error:
+            print(f"MCP server '{name}' connection error ({type(error).__name__})", file=sys.stderr)
 
     def list_tools(self) -> List[Dict[str, Any]]:
         """Sync wrapper to list all tools from all active sessions."""

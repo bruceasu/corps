@@ -599,6 +599,79 @@ class PiRuntimeTest(unittest.TestCase):
             self.assertEqual(rpc_model("signed", "two"), models[1])
             self.assertEqual((models[0]["contextWindow"], models[0]["maxTokens"], models[0]["input"]), (128000, 16384, ["text"]))
 
+    def test_pi_model_key_aliases_are_credential_blind(self):
+        from _runtime.llm_runtime import _compatible_connection
+        from _runtime.model_catalog import endpoint, rpc_models
+
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {
+            "CORPS_CONFIG_DIR": temp, "FIXTURE_KEY": "test-secret",
+        }, clear=True):
+            record = {"baseUrl": "https://example.invalid/v1", "api": "openai-completions", "models": [{"id": "one"}]}
+            path = Path(temp) / "models.json"
+            for alias in ("$FIXTURE_KEY", "${FIXTURE_KEY}"):
+                path.write_text(json.dumps({"providers": {"fixture": {**record, "apiKey": alias}}}), encoding="utf-8")
+                self.assertEqual(_compatible_connection("fixture", "one"), ("test-secret", record["baseUrl"], "one"))
+                exposed = json.dumps(rpc_models("fixture", "one"))
+                self.assertIn('"id": "one"', exposed)
+                self.assertNotIn("test-secret", exposed)
+                self.assertNotIn("FIXTURE_KEY", exposed)
+            for unsupported in ({"apiKey": "!command"}, {"apiKey": "literal"}, {"api": "anthropic-messages"}):
+                with self.assertRaises(ValueError):
+                    endpoint("fixture", {"fixture": {**record, "apiKey": "$FIXTURE_KEY", **unsupported}})
+            self.assertEqual(endpoint("fixture", {"fixture": {**record, "apiKey": "$IGNORED_KEY",
+                                                               "apiKeyEnv": "FIXTURE_KEY"}})[1], "FIXTURE_KEY")
+
+    def test_mcp_stdio_config_layers_are_trust_gated(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from _runtime.mcp_runtime import _MCP_AVAILABLE, MCPManager
+
+        if not _MCP_AVAILABLE:
+            self.skipTest("MCP SDK is unavailable")
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {
+            "MCP_SERVER_CLOCK": "environment-command",
+            "MCP_SERVER_LEGACY": "legacy-command legacy-arg",
+        }, clear=True), redirect_stderr(StringIO()) as errors:
+            root = Path(temp).resolve()
+            home, project = root / "agent", root / "project"
+            for folder in (home, project / ".pi", project / ".corps"):
+                folder.mkdir(parents=True)
+            (home / "mcp.json").write_text(json.dumps({"mcpServers": {
+                "clock": {"command": "global-command", "env": {"PRIVATE": "test-secret"}, "cwd": "runtime"},
+                "other": {"command": "other-command"},
+            }}), encoding="utf-8")
+            (project / ".pi" / "mcp.json").write_text(json.dumps({"mcpServers": {
+                "clock": {"command": "project-command", "args": ["with space"], "cwd": "tools"},
+                "other": {"enabled": False},
+                "invalid": {"url": "https://example.invalid", "headers": {"Authorization": "test-secret"}},
+            }}), encoding="utf-8")
+            user = MCPManager()
+            user.initialize_from_env()
+            user.load_config(home)
+            self.assertEqual(user.server_params["clock"].command, "global-command")
+            self.assertEqual(Path(user.server_params["clock"].cwd), home / "runtime")
+            self.assertIn("other", user.server_params)
+            self.assertEqual(errors.getvalue(), "")
+
+            project_only = MCPManager()
+            project_only.initialize_from_env()
+            project_only.load_config(home, project)
+            self.assertNotIn("other", project_only.server_params)
+            (project / ".corps" / "mcp.json").write_text('{"mcpServers":{"other":{"enabled":true}}}', encoding="utf-8")
+
+            trusted = MCPManager()
+            trusted.initialize_from_env()
+            trusted.load_config(home, project)
+            clock = trusted.server_params["clock"]
+            self.assertEqual((clock.command, clock.args, clock.env), ("project-command", ["with space"], None))
+            self.assertEqual(Path(clock.cwd), project / "tools")
+            self.assertEqual(trusted.server_params["other"].command, "other-command")
+            self.assertEqual(trusted.server_params["legacy"].args, ["legacy-arg"])
+            self.assertNotIn("invalid", trusted.server_params)
+            self.assertIn("unsupported stdio server invalid", errors.getvalue())
+            self.assertNotIn("test-secret", errors.getvalue())
+            self.assertFalse(trusted.sessions)
+
     def test_rpc_prompt_acceptance_precedes_execution_events(self):
         output = io.StringIO()
         write = json_writer(output)

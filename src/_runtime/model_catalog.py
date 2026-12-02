@@ -181,7 +181,9 @@ def rpc_models(active_provider, active_model):
 
 
 def configured_providers():
-    home = Path(os.getenv("CORPS_CONFIG_DIR", str(Path.home() / ".config" / "corps"))).expanduser()
+    from resources import config_dir
+
+    home = config_dir()
     path = home / "models.json"
     if not path.is_file():
         return {}
@@ -205,6 +207,14 @@ def endpoint(provider, configured=None):
     url = urlsplit(base)
     loopback = url.hostname in {"localhost", "127.0.0.1", "::1"}
     key_name = record.get("apiKeyEnv", "")
+    if "apiKeyEnv" not in record and "apiKey" in record:
+        reference = record["apiKey"]
+        match = re.fullmatch(r"\$(?:\{([A-Z][A-Z0-9_]+)\}|([A-Z][A-Z0-9_]+))", reference) if isinstance(reference, str) else None
+        if not match:
+            raise ValueError("A custom apiKey must reference an environment variable")
+        key_name = match[1] or match[2]
+    if record.get("api", "openai-completions") != "openai-completions":
+        raise ValueError("Custom providers use the openai-completions API")
     oauth = isinstance(record.get("oauth"), dict)
     if (url.scheme not in ({"http", "https"} if loopback else {"https"}) or not url.hostname or url.username
             or url.password or url.query or url.fragment):

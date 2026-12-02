@@ -18,7 +18,8 @@ from themes import builtin_theme, parse_theme
 
 
 def config_dir():
-    return Path(os.getenv("CORPS_CONFIG_DIR", str(Path.home() / ".config" / "corps"))).expanduser()
+    configured = os.getenv("CORPS_CONFIG_DIR")
+    return Path(configured).expanduser() if configured is not None else Path.home() / ".config" / "corps"
 
 
 def load_text(path, limit=65536):

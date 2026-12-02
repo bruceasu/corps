@@ -67,6 +67,8 @@ RPC 客户端可发送 `{"type":"bash","id":"check","command":"pwd"}`，命令�
 
 原生 RPC 模型请求遇到临时错误或限流时默认最多重试 3 次，等待 2、4、8 秒。客户端可监听 `auto_retry_start` 与 `auto_retry_end`，在等待期间发送 `abort_retry`。已完成的工具回执会随重试请求发给模型。`set_auto_retry` 把开关保存到个人 `settings.json` 的 `retry.enabled`，同处的 `maxRetries` 和 `baseDelayMs` 控制次数和间隔。
 
+自定义供应商使用 `openai-completions`。在用户目录的 `models.json` 中，可用 `apiKeyEnv` 指定环境变量名，或用 `apiKey` 的 `$NAME`、`${NAME}` 写法引用环境变量。同时提供时，以 `apiKeyEnv` 为准。
+
 工作区指令每个目录只选一份，优先级从高到低为 `AGENTS.override.md`、`AGENTS.md`、`AGENTS.MD`、`CLAUDE.md`、`CLAUDE.MD`。先加载用户配置目录，再从祖先目录到当前目录。嵌套 Git worktree 有同名指令时会取代主仓库那一份。用 `--no-context-files` 或 `-nc` 跳过这类指令文件。受信任资源层的 `SYSTEM.md` 和 `APPEND_SYSTEM.md` 仍会加载。
 
 资源按用户配置、已启用的资源包、受信任项目的 `.pi`、受信任项目的 `.corps` 的顺序加载。同名 Skill 和提示模板使用后加载的版本。`settings.json` 的对象按字段递归合并，数组和单值由后加载的值整体覆盖。例如项目只设置 `retry.maxRetries` 时，仍会继承用户设置的 `retry.baseDelayMs`。
@@ -332,6 +334,18 @@ python src/main.py dispatch --tool dispatch --instruction "你的任务描述" -
 系统现已原生支持 MCP 协议，允许接入外部工具服务器（如 Google Maps, GitHub, Slack 等）。
 
 #### 配置方法
+可将 stdio 服务器写入用户配置目录的 `mcp.json`。用 `--trust-project` 启动时，还会加载当前目录下的 `.pi/mcp.json` 和 `.corps/mcp.json`。
+
+```json
+{
+  "mcpServers": {
+    "clock": {"command": "python", "args": ["clock_mcp.py"], "cwd": "tools"}
+  }
+}
+```
+
+同名服务器依次由环境变量、用户配置、`.pi`、`.corps` 覆盖，完整定义会替换整条服务器记录。使用 `{"enabled": false}` 可停用上一层的服务器。用户配置的相对 `cwd` 以用户配置目录为基准，项目配置以当前工作目录为基准。 `--no-mcp` 会跳过 MCP 初始化。
+
 在 `.env` 文件中通过环境变量定义 MCP 服务器：
 - **简单命令**: `MCP_SERVER_<NAME>="command args..."`
 - **JSON 配置**: `MCP_SERVER_<NAME>='{"command": "node", "args": ["path/to/server.js"], "env": {"KEY": "VALUE"}}'`
