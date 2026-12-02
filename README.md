@@ -165,6 +165,34 @@ def setup(api):
 
 `ui.get_editor_component()` 返回当前安装的工厂，使用默认编辑器时返回 `None`。切换保留草稿和游标。替换、成功重载和退出时会调用组件可选的 `dispose()`。RPC 和无界面模式返回 `None`，跳过组件工厂。`TERM=dumb` 使用 prompt_toolkit 的纯文本提示。
 
+扩展命令可以用 `ui.custom()` 显示自己的交互组件。工厂接收 `(app, theme, keys, done)`，可同步或异步返回 prompt_toolkit 容器。组件用 `done(value)` 把任意 Python 值交回调用者。
+
+```python
+from prompt_toolkit.widgets import TextArea
+
+
+def setup(api):
+    def ask(_):
+        def factory(app, theme, keys, done):
+            entry = TextArea(prompt="Tag: ", multiline=False)
+
+            @keys.add("enter")
+            def submit(event):
+                done(entry.text)
+
+            return entry
+
+        value = api.ui.custom(factory, timeout=30_000)
+        if value is not None:
+            api.ui.notify(f"Tag: {value}")
+
+    api.register_command("tag", "输入标签", ask)
+```
+
+默认暂时替换输入区域，关闭后恢复草稿。Esc、Ctrl+C、Ctrl+D、超时或可选的 `signal` 取消均返回 `None`。组件可提供 `dispose()`。RPC 和无界面模式返回 `None`。
+
+使用 `overlay=True` 可在独立终端画面中显示浮层，关闭后返回聊天。 `overlay_options` 可传入 prompt_toolkit 的 `Float` 参数字典或在显示时返回字典的函数，例如 `{"top": 2, "width": 30}`。用 `non_capturing=True` 可让浮层初始不获取焦点。 `on_handle` 在 UI 线程收到句柄，支持查询位置、控制显示和焦点。浮层打开期间，主输入暂停。
+
 交互终端支持扩展补全。下面的扩展会在主输入框输入 `%` 时显示两个阶段，Tab 或 Enter 可选用当前项。其他输入会交给之前的提供器，包括内置的 `/命令` 和 `@文件` 补全。
 
 ```python

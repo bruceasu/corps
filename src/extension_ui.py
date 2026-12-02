@@ -8,7 +8,7 @@ from themes import builtin_theme
 
 
 _display = ContextVar("corps_extension_display", default=None)
-DIALOG_METHODS = frozenset(("select", "confirm", "input", "editor"))
+DIALOG_METHODS = frozenset(("select", "confirm", "input", "editor", "custom"))
 
 
 @contextmanager
@@ -145,6 +145,18 @@ class ExtensionUI:
         if prefill is not None:
             fields["prefill"] = prefill
         return self._request("editor", fields, timeout)
+
+    def custom(self, factory, *, overlay=False, overlay_options=None, on_handle=None, timeout=None, signal=None):
+        if not callable(factory):
+            raise ValueError("Custom UI requires a component factory")
+        if not isinstance(overlay, bool):
+            raise ValueError("Custom UI overlay requires True or False")
+        if overlay_options is not None and not isinstance(overlay_options, dict) and not callable(overlay_options):
+            raise ValueError("Overlay options require a dictionary or a callable")
+        if on_handle is not None and not callable(on_handle):
+            raise ValueError("Overlay handle callback must be callable")
+        return self._request("custom", {"factory": factory, "overlay": overlay,
+                                       "overlay_options": overlay_options, "on_handle": on_handle}, timeout, signal)
 
     def notify(self, message, level=None):
         if level not in (None, "info", "warning", "error"):

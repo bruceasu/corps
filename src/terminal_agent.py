@@ -23,6 +23,7 @@ from prompt_toolkit.utils import is_dumb_terminal
 from _runtime.turn_control import TurnControl
 from extension_ui import DIALOG_METHODS, TerminalInputListeners, use_extension_ui
 from terminal_autocomplete import TerminalAutocomplete
+from terminal_custom import show_custom
 from terminal_draft import DraftPastes, normalize_text
 from terminal_footer import FooterData
 from terminal_indicator import WorkingIndicator
@@ -155,9 +156,9 @@ class TerminalExtensionView:
         self.editor_component = None
         self.editor_factory = None
         self.switching_editor = False
-        editor_slot = next(container for container in prompt.layout.walk()
-                           if isinstance(container, ConditionalContainer) and container.content is self.default_editor)
-        editor_slot.content = DynamicContainer(lambda: self.editor_container)
+        self.editor_slot = next(container for container in prompt.layout.walk()
+                                if isinstance(container, ConditionalContainer) and container.content is self.default_editor)
+        self.editor_slot.content = DynamicContainer(lambda: self.editor_container)
         self.attach(prompt)
 
     def set_editor(self, factory):
@@ -373,6 +374,17 @@ async def terminal_dialog(fields, *, stopped=None, view=None):
 
     if cancelled():
         return None
+    if method == "custom":
+        if view is None:
+            return None
+        timeout = fields.get("timeout")
+        read = show_custom(fields, view)
+        if signal is not None or stopped is not None:
+            read = _read_until_cancelled(read, cancelled)
+        try:
+            return await asyncio.wait_for(read, timeout / 1000 if timeout else None)
+        except (EOFError, KeyboardInterrupt, asyncio.TimeoutError):
+            return None
     keys = KeyBindings()
 
     @keys.add("escape")

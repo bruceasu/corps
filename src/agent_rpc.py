@@ -80,7 +80,7 @@ class RpcDialogs:
             return False
         if fields["method"] in ("setToolsExpanded", "setWorkingMessage", "setWorkingVisible", "setWorkingIndicator",
                                 "setHeader", "setFooter", "addAutocompleteProvider", "setHiddenThinkingLabel",
-                                "onTerminalInput", "setEditorComponent", "getEditorComponent"):
+                                "onTerminalInput", "setEditorComponent", "getEditorComponent", "custom"):
             return None
         if fields["method"] == "getEditorText":
             return ""

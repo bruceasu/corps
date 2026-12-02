@@ -434,7 +434,7 @@ class PythonExtensionTest(unittest.TestCase):
         self.assertIsNone(ui.get_theme("dark"))
         self.assertEqual(ui.set_theme("dark"), {"success": False, "error": "UI not available"})
 
-    def test_rpc_passes_over_custom_editor_factory(self):
+    def test_rpc_passes_over_custom_ui_factories(self):
         from agent_rpc import RpcDialogs
         from extension_ui import use_extension_ui
 
@@ -447,8 +447,133 @@ class PythonExtensionTest(unittest.TestCase):
             ui.set_editor_component(factory)
             self.assertIsNone(ui.get_editor_component())
             ui.set_editor_component()
+            self.assertIsNone(ui.custom(factory))
         factory.assert_not_called()
         send.assert_not_called()
+
+    def test_custom_ui_result_overlay_cancellation_and_live_draft(self):
+        from contextvars import copy_context
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.layout import HSplit
+        from prompt_toolkit.output import DummyOutput
+        from prompt_toolkit.widgets import TextArea
+        from chat import ChatCli
+        from terminal_agent import run_terminal
+
+        ui = self.resources.ui
+        contexts, prompts, opened, disposed, turns, handles = [], [], [], [], [], []
+        self.resources.register_command("ui-context", "Capture UI context", lambda _: contexts.append(copy_context()))
+        cli = ChatCli("openai", "fixture", self.root / "knowledge", session_manager=self.agent.session_manager)
+        cli.use_resources(self.resources)
+        cli.history = None
+        cli._complete_turn = lambda text, *_: turns.append(text)
+        original = cli._prompt_session
+
+        def prompt_session(pastes):
+            prompt = original(pastes)
+            prompts.append(prompt)
+            return prompt
+
+        cli._prompt_session = prompt_session
+
+        class Component(HSplit):
+            def dispose(self):
+                disposed.append(self)
+
+        def factory(app, theme, keys, done):
+            entry = TextArea(multiline=False)
+            component = Component([entry])
+            opened.append((app, component))
+
+            @keys.add("enter")
+            def submit(event):
+                done({"value": entry.text})
+                done("ignored")
+
+            return component
+
+        async def overlay_factory(*args):
+            await asyncio.sleep(0)
+            return factory(*args)
+
+        async def exercise(pipe):
+            async def until(predicate):
+                async def wait():
+                    while not predicate():
+                        await asyncio.sleep(0.01)
+                await asyncio.wait_for(wait(), 4)
+
+            async def call(fn, *args, **kwargs):
+                return await asyncio.to_thread(contexts[0].copy().run, fn, *args, **kwargs)
+
+            task = asyncio.create_task(run_terminal(cli))
+            try:
+                await until(lambda: prompts and prompts[0].app.is_running)
+                pipe.send_text("/ui-context\rABC\x1b[D")
+                await until(lambda: contexts and prompts[0].default_buffer.cursor_position == 2)
+                remove = await call(ui.on_terminal_input, lambda data: {"data": "i"} if data == "#" else None)
+                modal = asyncio.create_task(call(ui.custom, factory))
+                await until(lambda: opened and opened[-1][0].is_running)
+                self.assertNotIn(prompts[0].layout.current_window, list(opened[-1][0].layout.walk()))
+                pipe.send_text("#nline\r")
+                self.assertEqual(await asyncio.wait_for(modal, 4), {"value": "inline"})
+                await call(remove)
+                self.assertEqual(disposed, [opened[0][1]])
+
+                modal = asyncio.create_task(call(ui.custom, overlay_factory, overlay=True,
+                                                 overlay_options=lambda: {"top": 0, "width": 18},
+                                                 on_handle=handles.append))
+                await until(lambda: handles and handles[0].get_bounds())
+                handle = handles[0]
+                self.assertEqual(handle.get_bounds()["width"], 18)
+                self.assertTrue(handle.is_focused())
+                self.assertIn(prompts[0].layout.current_window, list(opened[-1][0].layout.walk()))
+                handle.set_hidden(True)
+                self.assertFalse(handle.is_focused())
+                self.assertIsNone(handle.get_bounds())
+                handle.set_hidden(False)
+                handle.focus()
+                self.assertTrue(handle.is_focused())
+                pipe.send_text("overlay\r")
+                self.assertEqual(await asyncio.wait_for(modal, 4), {"value": "overlay"})
+                self.assertTrue(handle.is_hidden())
+
+                signal = threading.Event()
+                modal = asyncio.create_task(call(ui.custom, factory, signal=signal))
+                await until(lambda: len(opened) == 3 and opened[-1][0].is_running)
+                signal.set()
+                self.assertIsNone(await asyncio.wait_for(modal, 4))
+                modal = asyncio.create_task(call(ui.custom, factory))
+                await until(lambda: len(opened) == 4 and opened[-1][0].is_running)
+                pipe.send_text("\x1b")
+                self.assertIsNone(await asyncio.wait_for(modal, 4))
+                self.assertIsNone(await call(ui.custom, factory, timeout=100))
+                self.assertEqual(disposed, [component for _, component in opened])
+
+                async def early(app, theme, keys, done):
+                    done(False)
+                    await asyncio.Event().wait()
+
+                self.assertIs(await asyncio.wait_for(call(ui.custom, early), 4), False)
+                with self.assertRaisesRegex(ValueError, "invalid fixture"):
+                    def broken(*args):
+                        raise ValueError("invalid fixture")
+                    await call(ui.custom, broken)
+
+                await until(lambda: prompts[0].app.is_running
+                            and prompts[0].default_buffer.cursor_position == 2)
+                pipe.send_text("X\r")
+                await until(lambda: turns == ["ABXC"] and prompts[0].app.is_running)
+                pipe.send_text("/exit\r")
+                await asyncio.wait_for(task, 4)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        with patch.dict(os.environ, {"TERM": "xterm"}), create_pipe_input() as pipe, \
+                create_app_session(input=pipe, output=DummyOutput()):
+            asyncio.run(exercise(pipe))
 
     def test_custom_editor_switch_keeps_live_draft_and_submit(self):
         from contextvars import copy_context

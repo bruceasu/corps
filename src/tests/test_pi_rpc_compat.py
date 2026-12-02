@@ -933,7 +933,7 @@ console.log(JSON.stringify(trace));
             root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
             pi, corps = root / "display.ts", root / "display.py"
             pi.write_text("""export default function (pi) {
-    pi.registerCommand("display", { description: "Update UI", handler: (_, {ui}) => {
+    pi.registerCommand("display", { description: "Update UI", handler: async (_, {ui}) => {
         ui.setStatus("build", "Running"); ui.setStatus("build", ""); ui.setStatus("build", undefined);
         ui.setWidget("notes", ["one", "two"]); ui.setWidget("notes", [], {placement: "belowEditor"});
         ui.setWidget("notes", () => { throw Error("RPC invoked a widget factory"); });
@@ -943,6 +943,7 @@ console.log(JSON.stringify(trace));
         ui.setEditorComponent(unsupportedFactory);
         if (ui.getEditorComponent() !== undefined) throw Error("RPC exposed an editor factory");
         ui.setEditorComponent();
+        if (await ui.custom(unsupportedFactory) !== undefined) throw Error("RPC returned custom UI result");
         const unsubscribe = ui.onTerminalInput(unsupportedFactory); unsubscribe(); unsubscribe();
         ui.setHiddenThinkingLabel("Custom"); ui.setHiddenThinkingLabel(""); ui.setHiddenThinkingLabel();
         ui.setWidget("notes", undefined, {placement: "aboveEditor"});
@@ -980,6 +981,7 @@ console.log(JSON.stringify(trace));
         ui.set_editor_component(factory)
         assert ui.get_editor_component() is None
         ui.set_editor_component()
+        assert ui.custom(factory) is None
         unsubscribe = ui.on_terminal_input(factory)
         unsubscribe()
         unsubscribe()

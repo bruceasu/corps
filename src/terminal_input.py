@@ -89,20 +89,21 @@ def _replacement(data):
 
 def attach_terminal_input(prompt, listeners, dispatch=None):
     dispatch = dispatch or listeners.dispatch
-    _attach_application(prompt.app, listeners, dispatch)
+    attach_application_input(prompt.app, listeners, dispatch)
     dumb_prompt = prompt._dumb_prompt
 
     @contextmanager
     def filtered_dumb_prompt(*args, **kwargs):
         # prompt_toolkit creates a fresh Application for each read on TERM=dumb.
         with dumb_prompt(*args, **kwargs) as app:
-            _attach_application(app, listeners, dispatch)
+            attach_application_input(app, listeners, dispatch)
             yield app
 
     prompt._dumb_prompt = filtered_dumb_prompt
 
 
-def _attach_application(app, listeners, dispatch):
+def attach_application_input(app, listeners, dispatch=None):
+    dispatch = dispatch or listeners.dispatch
     processor = app.key_processor
     feed = processor.feed_multiple
     empty = processor.empty_queue
