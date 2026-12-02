@@ -1,7 +1,7 @@
 # FD-161: corps 补齐 pi 的 OAuth、包生态与协议兼容
 
-**Status:** In Progress
-**Revision:** 28
+**Status:** Closed
+**Revision:** 29
 **Priority:** Medium
 **Evidence policy:** Markdown
 **Review policy:** Independent
@@ -18,6 +18,8 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 - [ ] 1.4 对工作区指令、资源层、模型和 MCP 配置、内置工具及 Windows/Linux/macOS 做上游行为对照。覆盖主路径和失败恢复。
 
 ## 收尾验收
+
+FD-161 按用户确认归档为 Closed。保留已验证的 Python 核心交付、Windows 测试和工具选择专项复审。原工作项的复选框保留完整范围的验收状态，尚未覆盖的行为在后续按证据验收。
 
 核心交付以 Python CLI 的日常使用、Pi 1.0.2 行为对照及独立复审为准。需要外部服务或设备的验收单列，完成状态按实测证据更新。
 
@@ -147,5 +149,8 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 
 ## Sources
 
-- [首批实现 FD-160](../archive/FD-160/FD-160_CORPS_PI.md)
+- [首批实现 FD-160](../FD-160/FD-160_CORPS_PI.md)
 - 本地 pi 的 `docs/extensions.md`、`docs/packages.md`、`docs/providers.md`、`docs/session-format.md`、`docs/rpc-commands.md`、`docs/rpc-extension-ui.md` 和 `docs/themes.md`。
+
+**Closed:** 2026-12-02
+**Disposition reason:** 按用户确认，归档已交付的 Python 核心范围。保留 119 项 Windows 验证及工具选择专项复审。其余 RPC 和工具行为差异、真实 OAuth 与订阅、跨平台终端及分享上传留作后续验收。

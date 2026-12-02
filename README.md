@@ -4,6 +4,14 @@
 
 目前采用 **纯 Python** 架构，提供轻量级的启动响应、灵活的插件扩展以及交互式的终端体验。它专注于提供一个高性能、易于定制的 AI 编排框架。
 
+## Pi 1.0.2 兼容范围
+
+- **会话与 RPC** 支持 UTF-8 JSONL、提示与插话、排队与取消、会话树及压缩。用 `import-pi` 和 `export-pi` 在两边交换本地会话。
+- **扩展与工具** 提供 Python 扩展接口、27 个扩展 UI 对应入口、本地资源包、项目授权及会话工具选择。扩展以 Python 编写。
+- **连接** 支持自定义 OpenAI 兼容端点、通用 OAuth PKCE 和 stdio MCP。Windows 上完成了 Pi 进程对照和本机 MCP 握手及失败恢复验证。
+
+已归档的 FD-161 记录了 119 项 Windows 测试及工具选择专项复审。各供应商的真实 OAuth 与订阅、Linux 和 macOS 实体终端、外部分享上传仍待验收。HTTP MCP、MCP OAuth 和其余 RPC 行为差异见 [FD-161 归档](docs/features/archive/FD-161/FD-161_CORPS_PI_OAUTH.md)。
+
 ## 核心理念：DPEF 闭环
 - **Planning (计划)**：基于项目上下文生成动态执行计划（Checklist）。
 - **Execution (执行)**：调用 Python 编写的原子 Tools 或复合 Skills。
@@ -228,7 +236,7 @@ def setup(api):
 
 工厂按登记顺序包装，最后登记的提供器最先收到输入。建议可以同步返回，也可以异步返回。`signal` 是 `asyncio.Event`，输入变化或关闭提示时会发出取消信号。主动按 Tab 时，提供器可通过 `should_trigger_file_completion(document)` 决定是否进行强制补全。`apply_completion(document, item)` 可返回新的 `Document`，指定整份草稿和游标位置。成功执行 `/reload` 后会重新读取扩展在 `setup` 中的登记，命令运行期间追加的提供器只在本次加载期间生效。RPC 和无界面模式会跳过工厂。
 
-RPC 的 `get_commands` 返回扩展命令、提示模板和 Skills，以及从文件加载的命令来源。将 `/名称 参数` 作为 `prompt` 的 `message` 即可使用。移植进度见 [FD-161](docs/features/FD-161/FD-161_CORPS_PI_OAUTH.md)。
+RPC 的 `get_commands` 返回扩展命令、提示模板和 Skills，以及从文件加载的命令来源。将 `/名称 参数` 作为 `prompt` 的 `message` 即可使用。
 
 ### 本地扩展包
 

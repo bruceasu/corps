@@ -35,7 +35,7 @@ FD-159 接入了原生工具循环。`corps` 仍需覆盖 pi 的交互、会话�
 
 ## Scope
 
-源码 `D:/03_projects/AI-tools/pi`，实现仓库 `D:/03_projects/AI-tools/corps`。本批交付 Python 用户入口，后续按 [FD-161](../../FD-161/FD-161_CORPS_PI_OAUTH.md) 继续完整移植。TypeScript 插件、OAuth 真实账号及外部分享需要另有可验证的契约和运行权限。
+源码 `D:/03_projects/AI-tools/pi`，实现仓库 `D:/03_projects/AI-tools/corps`。本批交付 Python 用户入口，后续按 [FD-161](../FD-161/FD-161_CORPS_PI_OAUTH.md) 继续完整移植。TypeScript 插件、OAuth 真实账号及外部分享需要另有可验证的契约和运行权限。
 
 ## Verification
 
