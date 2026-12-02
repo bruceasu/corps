@@ -36,6 +36,8 @@ def add_agent_options(parser, *, suppress_defaults=False):
     parser.add_argument("--trust-project", action="store_true", default=defaults)
     parser.add_argument("--extension", action="append", default=defaults)
     parser.add_argument("--no-extensions", action="store_true", default=defaults)
+    parser.add_argument("--no-context-files", "-nc", action="store_true", default=defaults,
+                        help="Disable AGENTS.md and CLAUDE.md discovery and loading")
     parser.add_argument("--no-mcp", action="store_true", default=defaults)
 
 
@@ -47,7 +49,7 @@ def start_agent(args, parser):
 
     with redirect_stdout(sys.stderr):
         resources = Resources(trust_project=bool(args.trust_project), extensions=args.extension or (),
-                              load_extensions=not args.no_extensions)
+                              load_extensions=not args.no_extensions, load_context_files=not args.no_context_files)
     provider = args.provider or os.getenv("CORPS_PROVIDER") or resources.settings.get("defaultProvider", "openai")
     model = args.model or os.getenv("CORPS_MODEL") or resources.settings.get("defaultModel", "gpt-4o-mini")
     knowledge_dir = Path(args.knowledge_dir).expanduser() if args.knowledge_dir else None

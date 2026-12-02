@@ -661,6 +661,69 @@ class PiRuntimeTest(unittest.TestCase):
             with patch.dict(os.environ, {"CORPS_CONFIG_DIR": str(root / "home")}), patch.object(Path, "lstat", lstat):
                 self.assertNotIn("reparse contents", Resources(project).instructions)
 
+    def test_instruction_discovery_in_nested_worktree(self):
+        with tempfile.TemporaryDirectory() as temp:
+            outer = Path(temp).resolve()
+            main = outer / "main"
+            worktree = main / ".wt" / "feature"
+            cwd = worktree / "src"
+            cwd.mkdir(parents=True)
+            gitdir = main / ".git" / "worktrees" / "feature"
+            gitdir.mkdir(parents=True)
+            (gitdir / "HEAD").write_text("ref: refs/heads/feature\n", encoding="utf-8")
+            (main / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+            (worktree / ".git").write_text("gitdir: ../../.git/worktrees/feature\n", encoding="utf-8")
+            (outer / "AGENTS.md").write_text("outer guidelines", encoding="utf-8")
+            (main / "AGENTS.md").write_text("main guidelines", encoding="utf-8")
+            (main / "CLAUDE.md").write_text("independent main guidelines", encoding="utf-8")
+            (worktree / "AGENTS.md").write_text("worktree guidelines", encoding="utf-8")
+            (cwd / "AGENTS.override.md").write_text("task guidelines", encoding="utf-8")
+            (cwd / "AGENTS.md").write_text("superseded task guidelines", encoding="utf-8")
+
+            instructions = Resources(cwd, config_home=outer).instructions
+            self.assertEqual(instructions.count("outer guidelines"), 1)
+            self.assertNotIn("main guidelines", instructions)
+            self.assertNotIn("superseded task guidelines", instructions)
+            self.assertLess(instructions.index("outer guidelines"), instructions.index("worktree guidelines"))
+            self.assertLess(instructions.index("worktree guidelines"), instructions.index("task guidelines"))
+
+            (main / "AGENTS.md").unlink()
+            instructions = Resources(cwd, config_home=outer).instructions
+            self.assertLess(instructions.index("independent main guidelines"), instructions.index("worktree guidelines"))
+            (main / "AGENTS.md").write_text("main guidelines", encoding="utf-8")
+            (worktree / "AGENTS.md").unlink()
+            self.assertIn("main guidelines", Resources(cwd, config_home=outer).instructions)
+
+            (worktree / "AGENTS.md").write_text("worktree guidelines", encoding="utf-8")
+            (gitdir / "commondir").write_text("missing\n", encoding="utf-8")
+            self.assertIn("main guidelines", Resources(cwd, config_home=outer).instructions)
+
+    def test_no_context_files_skips_context_only_and_persists_on_reload(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cwd = Path(temp).resolve()
+            home = cwd / "config"
+            home.mkdir()
+            (home / "SYSTEM.md").write_text("system rules", encoding="utf-8")
+            (home / "APPEND_SYSTEM.md").write_text("extra rules", encoding="utf-8")
+            (home / "CLAUDE.md").write_text("global context", encoding="utf-8")
+            (cwd / "AGENTS.md").write_text("x" * 32769, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "32 KiB"):
+                Resources(cwd, config_home=home)
+            resources = Resources(cwd, config_home=home, load_context_files=False)
+            resources.reload()
+            self.assertEqual(resources.instructions, "system rules\n\nextra rules")
+
+            main = Path(__file__).resolve().parents[1] / "main.py"
+            for args in (["--no-context-files"], ["chat", "-nc"]):
+                with self.subTest(args=args):
+                    result = subprocess.run([sys.executable, "-B", str(main), *args, "--mode", "rpc",
+                        "--no-session", "--no-mcp", "--no-extensions", "--model", "offline-fixture"],
+                        input=b'{"id":"state","type":"get_state"}\n', capture_output=True, cwd=cwd,
+                        timeout=8, env={**os.environ, "CORPS_CONFIG_DIR": str(home)}, check=True)
+                    (response,) = map(json.loads, result.stdout.splitlines())
+                    self.assertEqual(response["data"]["model"]["id"], "offline-fixture")
+
     def test_terminal_remains_available_for_steering_during_a_real_prompt_session(self):
         import asyncio
         try:

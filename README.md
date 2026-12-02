@@ -67,6 +67,8 @@ RPC 客户端可发送 `{"type":"bash","id":"check","command":"pwd"}`，命令�
 
 原生 RPC 模型请求遇到临时错误或限流时默认最多重试 3 次，等待 2、4、8 秒。客户端可监听 `auto_retry_start` 与 `auto_retry_end`，在等待期间发送 `abort_retry`。已完成的工具回执会随重试请求发给模型。`set_auto_retry` 把开关保存到个人 `settings.json` 的 `retry.enabled`，同处的 `maxRetries` 和 `baseDelayMs` 控制次数和间隔。
 
+工作区指令每个目录只选一份，优先级从高到低为 `AGENTS.override.md`、`AGENTS.md`、`AGENTS.MD`、`CLAUDE.md`、`CLAUDE.MD`。先加载用户配置目录，再从祖先目录到当前目录。嵌套 Git worktree 有同名指令时会取代主仓库那一份。用 `--no-context-files` 或 `-nc` 跳过这类指令文件。受信任资源层的 `SYSTEM.md` 和 `APPEND_SYSTEM.md` 仍会加载。
+
 ### Python 扩展
 
 将下面的文件保存为 `.corps/extensions/confirm_write.py`，在该项目下运行 `python src/main.py --trust-project`。模型请求 `write-file` 时，扩展会在原有工具权限检查之前询问用户。

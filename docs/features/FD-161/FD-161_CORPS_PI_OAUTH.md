@@ -1,7 +1,7 @@
 # FD-161: corps 补齐 pi 的 OAuth、包生态与协议兼容
 
 **Status:** In Progress
-**Revision:** 23
+**Revision:** 24
 **Priority:** Medium
 **Evidence policy:** Markdown
 **Review policy:** Independent
@@ -19,6 +19,8 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 
 ## Verification
 
+- Revision 24 对照 Pi 1.0.2 的 `loadProjectContextFiles`、资源加载用例和 CLI 参数。Windows 测试覆盖嵌套 worktree 同名去重、异名继承、缺失指令和无效 Git 元数据的回退。通过两个真实 corps CLI 进程在根命令及 `chat` 子命令验证禁用选项。重载后仍保留受信任层的系统提示。
+- Revision 24 运行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli test_resource_packages`，81 项通过，28 项需要 Pi 临时副本的对照用例跳过。3 个变更的 Python 文件通过内存编译。Linux、macOS 及真实 Pi 进程对照尚待实测。
 - Revision 23 对照 Pi 1.0.2 的交互和 RPC 源码。Windows 键盘管道验证了内嵌和浮层提交、终端监听器改写输入、浮层位置及焦点、重复完成、Esc、信号、超时、组件释放、工厂错误和主草稿的游标恢复。RPC 请求处理器验证工厂不被调用，也不会发送消息。
 - Revision 23 运行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli test_resource_packages`。79 项通过，28 项上游对照用例因未配置 Pi 临时副本而跳过。7 个变更的 Python 文件通过内存编译。实体终端和 Linux、macOS 尚待实测。
 - Revision 22 对照 Pi 1.0.2 的交互编辑器切换和 RPC 实现。Windows 键盘管道验证了在原游标位置继续写入、恢复默认编辑器、提交、拒绝无效组件，以及重载和退出时释放组件。RPC 请求处理器验证不调用工厂、不发送消息，读取返回空值。
@@ -66,6 +68,8 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 - %% NEEDS_INPUT: 真实 OAuth 和模型协议验收依赖目标服务的测试账号和调用授权。先完成不依赖真实凭据的协议与本地实现。
 
 ## 当前进度
+
+- 1.4 已核对指令文件优先级、祖先顺序及嵌套 Git worktree 的同名文件去重。加入 `--no-context-files` 和 `-nc`，覆盖启动与重载。保留普通文件检查、重解析点拒绝、32 KiB 大小限制与祖先扫描范围，以及既有的受信任系统提示层。
 
 - 1.1、1.3 Pi 的 27 个公开扩展 UI 方法均已有 Python 对应入口。新增 `custom()` 支持同步或异步工厂、替换输入区域、浮层、完成回调和取消。浮层采用 prompt_toolkit 的 `Float` 参数和独立终端画面。RPC 和无界面模式跳过工厂。
 - 1.1、1.3 交互终端支持 `set_hidden_thinking_label(label)`。思考区可在模型输出期间展开和收起，按当前会话的可见分支显示。原文只保留在终端内存中，沿用现有会话文件和模型上下文格式。

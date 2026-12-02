@@ -46,9 +46,30 @@ def local_instruction(path, directory):
         return None
 
 
+def linked_worktree_parent(project):
+    """Return the main checkout only for a worktree nested inside it."""
+    try:
+        marker = local_instruction(project / ".git", project)
+        prefix = "gitdir: "
+        if not marker or not marker.startswith(prefix):
+            return None
+        gitdir = (project / marker[len(prefix):].strip()).resolve(strict=True)
+        common = gitdir.parent.parent
+        if (common.name != ".git" or common.parent not in project.parents
+                or gitdir.parent.name != "worktrees"):
+            return None
+        pointer = local_instruction(gitdir / "commondir", gitdir)
+        if (not pointer or (gitdir / pointer.strip()).resolve(strict=True) != common
+                or not (gitdir / "HEAD").is_file() or not (common / "HEAD").is_file()):
+            return None
+        return common.parent
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
 class Resources:
     def __init__(self, directory=None, *, trust_project=False, extensions=(), load_extensions=True,
-                 config_home=None, package_records=None):
+                 config_home=None, package_records=None, load_context_files=True):
         cwd = Path(directory or Path.cwd()).resolve()
         self.root = cwd
         self.project = next((path for path in (cwd, *cwd.parents) if (path / ".git").exists()), cwd)
@@ -56,6 +77,7 @@ class Resources:
         self.trust_project = trust_project
         self.extra_extensions = tuple(Path(path).expanduser().resolve() for path in extensions)
         self.load_extensions = load_extensions
+        self.load_context_files = load_context_files
         self._load(package_records)
 
     def reload(self):
@@ -63,6 +85,22 @@ class Resources:
         candidate._load()
         self.notify("shutdown")
         self.__dict__ = candidate.__dict__
+
+    def _context_instructions(self):
+        names = ("AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD")
+        ancestry = [path for path in reversed(self.root.parents) if path.parent != path][-15:]
+        contexts = {}
+        for directory in dict.fromkeys([self.home, *ancestry, self.root]):
+            for name in names:
+                text = local_instruction(directory / name, directory)
+                if text is not None:
+                    contexts[directory] = (name, text)
+                    break
+        parent = linked_worktree_parent(self.project)
+        if (parent in contexts and parent != self.home and self.project in contexts
+                and contexts[parent][0] == contexts[self.project][0]):
+            del contexts[parent]
+        return [f"## {name} ({directory.name})\n{text}" for directory, (name, text) in contexts.items()]
 
     def _load(self, package_records=None):
         self.settings = {}
@@ -115,15 +153,7 @@ class Resources:
                     exports["skills"].append(name)
                 self.command_sources["skill", name] = self._source_info(path, directory, packages)
 
-        instructions = []
-        names = ("AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD")
-        ancestry = [path for path in reversed(self.root.parents) if path.parent != path][-15:]
-        for directory in [self.home, *ancestry, self.root]:
-            for name in names:
-                text = local_instruction(directory / name, directory)
-                if text is not None:
-                    instructions.append(f"## {name} ({directory.name})\n{text}")
-                    break
+        instructions = self._context_instructions() if self.load_context_files else []
         for filename in ("SYSTEM.md", "APPEND_SYSTEM.md"):
             path = next((directory / filename for directory in reversed(layers) if (directory / filename).is_file()), None)
             if path:
