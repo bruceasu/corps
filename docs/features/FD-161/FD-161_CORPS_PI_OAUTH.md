@@ -1,7 +1,7 @@
 # FD-161: corps 补齐 pi 的 OAuth、包生态与协议兼容
 
 **Status:** In Progress
-**Revision:** 27
+**Revision:** 28
 **Priority:** Medium
 **Evidence policy:** Markdown
 **Review policy:** Independent
@@ -25,7 +25,7 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 | --- | --- | --- |
 | 扩展和资源 | Python 扩展可安装、更新、回退并重载。覆盖项目授权，核对 27 个扩展 UI 方法的主要行为。 | Windows 现有扩展和资源回归通过。 |
 | RPC 和会话交换 | 同一客户端驱动两套本地进程，核对核心命令、事件顺序、会话恢复和 JSONL 交换。 | Windows 现有进程对照通过。剩余行为见 1.3。 |
-| 配置和内置工具 | 核对指令、资源、模型和工具选择，验证有效覆盖、禁用和异常配置回退。 | 指令及资源已验。内置工具选择待核对。 |
+| 配置和内置工具 | 核对指令、资源、模型和工具选择，验证有效覆盖、禁用和异常配置回退。 | 本轮工具选择与派发控制已通过专项独立复审。 |
 | MCP | 本机 stdio 服务可握手、列出工具、调用并在启动失败后恢复。 | Windows 本机通过。HTTP 和 OAuth 仍待后续对照。 |
 | 独立复审 | 审查核心变更及其验收证据，修正阻塞问题。 | 核心验收结束后执行。 |
 
@@ -37,6 +37,8 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 
 ## Verification
 
+- Revision 28 在 Windows 以 Pi 1.0.2 的 npm 锁文件和通过 SHA-256 校验的模型目录执行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli test_resource_packages test_github_mcp`，119 项全部通过。真实 CLI 对照以 `--tools read` 覆盖读取、工具回执、重试及取消。Python 用例覆盖分层修改、排除、停用、重载及受限会话拦截子派发。六个变更的 Python 文件通过内存编译。
+- Revision 28 独立复审发现内置 `subagent` 子进程不继承工具选择。修复后在有工具选择限制的会话中停用该入口，复查了候选、实际派发和 Skill 调用三处。专项复审通过。corps 重载会立即应用新的工具名单。 [复审记录](reviews/tool-selection.md)
 - Revision 27 在 Pi 1.0.2 临时副本按 npm 锁文件安装依赖，执行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli test_resource_packages test_github_mcp`。118 项均执行，117 项首轮通过。首轮使用最新公开模型数据，模型目录用例收到 88 个模型而预期为 91。按 Pi 的 `nix/model-catalog.json` 下载并校验 SHA-256 后，对锁定目录单独重跑该用例，91 个模型逐项通过。新增测试文件通过内存编译。进程对照使用本地合成数据和回环服务。
 - Revision 27 用真实 MCP SDK 子进程验证 stdio。先用不存在的脚本触发启动失败，再在同一管理器加载有效配置，完成握手、发现工具、回显调用及会话清理。仅使用临时目录和合成输入。
 - Revision 26 执行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli test_resource_packages test_github_mcp`。89 项通过，28 项需要 Pi 临时副本的用例跳过。五个变更的 Python 文件通过内存编译。真实 MCP 服务器握手、模型服务调用、上游进程对照、Linux 和 macOS 尚待实测。
@@ -92,6 +94,8 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 - %% NEEDS_INPUT: 真实 OAuth 和模型协议验收依赖目标服务的测试账号和调用授权。先完成不依赖真实凭据的协议与本地实现。
 
 ## 当前进度
+
+- 1.4 新增 `defaultTools`、`--tools`、`--exclude-tools`、`--no-tools` 和 `--no-builtin-tools`。模型工具列表与实际派发使用同一选择，可执行 Skill 对内层工具沿用该选择。保留 corps 未配置时的默认工具集合以及用户手动命令入口。
 
 - 1.4 对照用户级 `models.json` 及 MCP 配置。自定义 OpenAI 兼容模型支持 Pi 的两种环境变量引用。MCP 支持用户和受信任项目的 stdio `mcp.json`，覆盖按服务器记录进行，且能停用或重新启用上一层定义。HTTP MCP、MCP OAuth 以及 Pi 的其他模型 API 和内置模型覆盖字段仍有差异。
 

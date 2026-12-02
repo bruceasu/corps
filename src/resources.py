@@ -78,6 +78,35 @@ def merge_settings(base, overrides):
     return merged
 
 
+_TOOL_ALIASES = {"read": "read-file", "write": "write-file", "edit": "edit-file",
+                 "bash": "run-command", "ls": "list-files", "grep": "rg"}
+
+
+def _tool_name(name):
+    return _TOOL_ALIASES.get(name, name)
+
+
+def _tool_modifier(name):
+    return isinstance(name, str) and name.startswith(("+", "-"))
+
+
+def _default_tools(entries):
+    if entries is None:
+        return None
+    if not isinstance(entries, list) or any(
+            not isinstance(name, str) or not name.strip("+-").strip() for name in entries):
+        raise ValueError("defaultTools must be an array of tool names")
+    selected = {_tool_name(name) for name in entries if not _tool_modifier(name)}
+    if entries and not selected:
+        selected.update(_TOOL_ALIASES[name] for name in ("read", "bash", "edit", "write"))
+    for entry in entries:
+        if entry.startswith("+"):
+            selected.add(_tool_name(entry[1:]))
+        elif entry.startswith("-"):
+            selected.discard(_tool_name(entry[1:]))
+    return selected
+
+
 class Resources:
     def __init__(self, directory=None, *, trust_project=False, extensions=(), load_extensions=True,
                  config_home=None, package_records=None, load_context_files=True):
@@ -89,6 +118,7 @@ class Resources:
         self.extra_extensions = tuple(Path(path).expanduser().resolve() for path in extensions)
         self.load_extensions = load_extensions
         self.load_context_files = load_context_files
+        self.configure_tools()
         self._load(package_records)
 
     def reload(self):
@@ -142,6 +172,10 @@ class Resources:
                 parsed = json.loads(load_text(settings))
                 if not isinstance(parsed, dict):
                     raise ValueError("settings.json must contain an object")
+                previous = self.settings.get("defaultTools")
+                entries = parsed.get("defaultTools")
+                if isinstance(previous, list) and entries and isinstance(entries, list) and all(map(_tool_modifier, entries)):
+                    parsed["defaultTools"] = previous + entries
                 self.settings = merge_settings(self.settings, parsed)
             keys = directory / "keybindings.json"
             if keys.is_file():
@@ -164,6 +198,7 @@ class Resources:
                     exports["skills"].append(name)
                 self.command_sources["skill", name] = self._source_info(path, directory, packages)
 
+        self.default_tools = _default_tools(self.settings.get("defaultTools"))
         instructions = self._context_instructions() if self.load_context_files else []
         for filename in ("SYSTEM.md", "APPEND_SYSTEM.md"):
             path = next((directory / filename for directory in reversed(layers) if (directory / filename).is_file()), None)
@@ -201,6 +236,26 @@ class Resources:
         elif directory != self.home:
             info["scope"] = "project"
         return info
+
+    def configure_tools(self, *, tools=None, exclude=None, no_tools=False, no_builtin=False):
+        self.tool_allowlist = None if tools is None else {_tool_name(name.strip()) for name in tools.split(",") if name.strip()}
+        self.excluded_tools = {_tool_name(name.strip()) for name in (exclude or "").split(",") if name.strip()}
+        self.no_tools = no_tools and self.tool_allowlist is None
+        self.no_builtin_tools = no_builtin and self.tool_allowlist is None
+
+    def tool_enabled(self, name):
+        from tools import builtin_tools_dir
+
+        if self.no_tools or name in self.excluded_tools:
+            return False
+        # subagent starts its own dispatcher without the parent session's tool selection.
+        if name == "subagent" and (self.tool_allowlist is not None or self.excluded_tools
+                                   or self.no_builtin_tools or self.default_tools is not None):
+            return False
+        if self.tool_allowlist is not None:
+            return name in self.tool_allowlist
+        builtin = (builtin_tools_dir() / name).is_dir()
+        return not builtin or (not self.no_builtin_tools and (self.default_tools is None or name in self.default_tools))
 
     def packages(self):
         store = PackageStore(self.home)

@@ -34,6 +34,57 @@ class NativeAgentLoopTest(unittest.TestCase):
             self.assertEqual(invoke.call_count, 1)
             self.assertEqual([message.role for message in invoke.call_args.args[0].messages], ["system", "user"])
 
+    def test_resource_tool_selection_filters_schema_candidates_and_dispatch(self):
+        from resources import Resources
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home, project = root / "home", root / "project"
+            home.mkdir()
+            (project / ".corps").mkdir(parents=True)
+            (home / "settings.json").write_text('{"defaultTools":["read","bash"]}', encoding="utf-8")
+            (project / ".corps" / "settings.json").write_text('{"defaultTools":["-bash","+grep"]}', encoding="utf-8")
+            resources = Resources(project, config_home=home, trust_project=True)
+            self.loop.resources = resources
+            self.loop.tools_dir = root / "external"
+            self.loop.skills_dir = root / "skills"
+            del self.loop._build_capability_index
+            resources.register_tool("echo", "Local extension", lambda args: args["text"])
+
+            def names():
+                return {item["name"] for item in self.loop._build_capability_index()["candidates"] if item["kind"] == "tool"}
+
+            with patch("orchestrator.mcp_manager.list_tools", return_value=[]):
+                self.assertEqual(names(), {"read-file", "rg", "extension:echo"})
+                blocked = {"action": "tool", "name": "run-command", "args": {}}
+                with patch.object(self.loop, "execute_tool_func", create=True) as execute:
+                    self.assertFalse(self.loop._execute_action(blocked, "openai", "fixture")["ok"])
+                    execute.assert_not_called()
+                with patch.object(self.loop, "execute_skill_func", create=True,
+                                  return_value={"ok": False, "error": "fixture"}) as execute_skill:
+                    self.loop._execute_action({"action": "skill", "name": "fixture", "args": {}}, "openai", "fixture")
+                    allowed = execute_skill.call_args.kwargs["tool_enabled"]
+                    self.assertFalse(allowed("run-command"))
+                    self.assertTrue(allowed("read-file"))
+                resources.configure_tools(no_builtin=True)
+                self.assertEqual(names(), {"extension:echo"})
+                resources.configure_tools(tools="read,bash,extension:echo", exclude="bash")
+                self.assertEqual(names(), {"read-file", "extension:echo"})
+                resources.configure_tools(tools="read,subagent")
+                self.assertEqual(names(), {"read-file"})
+                subagent = {"action": "tool", "name": "subagent", "args": {"goal": "fixture"}}
+                with patch.object(self.loop, "execute_tool_func", create=True) as execute:
+                    self.assertFalse(self.loop._execute_action(subagent, "openai", "fixture")["ok"])
+                    execute.assert_not_called()
+                resources.configure_tools(tools="read")
+                resources.reload()
+                self.assertEqual(names(), {"read-file"})
+                resources.configure_tools(no_tools=True)
+                self.assertEqual(names(), set())
+                with patch("orchestrator.invoke_llm", return_value=reply("No tools needed.")) as invoke:
+                    self.assertEqual(self.loop.run_task(self.session, "openai", "fixture"), "No tools needed.")
+                    self.assertEqual(invoke.call_args.args[0].native_tools, ())
+
     def test_typed_tool_result_is_saved_and_duplicate_id_cannot_run_twice(self):
         arguments = json.dumps({"action": "tool", "name": "read-report", "args": {"token": "local-secret"}})
         call = LlmToolCall("call-read", "dispatch_tool", arguments)

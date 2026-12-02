@@ -73,6 +73,10 @@ RPC 客户端可发送 `{"type":"bash","id":"check","command":"pwd"}`，命令�
 
 资源按用户配置、已启用的资源包、受信任项目的 `.pi`、受信任项目的 `.corps` 的顺序加载。同名 Skill 和提示模板使用后加载的版本。`settings.json` 的对象按字段递归合并，数组和单值由后加载的值整体覆盖。例如项目只设置 `retry.maxRetries` 时，仍会继承用户设置的 `retry.baseDelayMs`。
 
+聊天和 RPC 会话可以在设置里用 `"defaultTools": ["read", "grep"]` 选择内置工具。较高层只写 `+名称`、`-名称` 时，会调整继承的选择。省略设置沿用 corps 默认工具集。只有增减项且没有继承名单时，从 `read,bash,edit,write` 开始调整。Pi 名称 `read`、`bash`、`edit`、`write`、`ls` 和 `grep` 分别对应 `read-file`、`run-command`、`edit-file`、`write-file`、`list-files` 和 `rg`。
+
+单次使用 `--tools read,grep` 选定工具，或用 `--exclude-tools bash` 排除工具。`--no-builtin-tools` 保留扩展和 MCP 工具，`--no-tools` 关闭模型端工具和 Skill 派发。有工具选择限制的会话会停用内置 `subagent`，因为它的独立进程尚无法继承会话限制。手动输入的终端命令仍走自己的执行入口。
+
 ### Python 扩展
 
 将下面的文件保存为 `.corps/extensions/confirm_write.py`，在该项目下运行 `python src/main.py --trust-project`。模型请求 `write-file` 时，扩展会在原有工具权限检查之前询问用户。

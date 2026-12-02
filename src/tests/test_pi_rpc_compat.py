@@ -311,7 +311,8 @@ class LivePiRpcTest(unittest.TestCase):
                        *(["--tools", "read"] if reads else ["--no-tools"]), "--no-skills",
                        "--no-prompt-templates", "--session", str(exported), "--session-dir", str(config), *arguments]
             else:
-                cmd = [sys.executable, "-B", str(SRC / "main.py"), "--no-mcp", *extension_args, "--session",
+                cmd = [sys.executable, "-B", str(SRC / "main.py"), "--no-mcp", *extension_args,
+                       *(["--tools", "read"] if reads else []), "--session",
                        "fixture", "--session-dir", str(sessions), "--knowledge-dir", str(config / "knowledge"), *arguments]
             client = RpcClient(cmd, root, env)
             stack.callback(client.close)

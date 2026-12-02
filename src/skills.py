@@ -218,7 +218,8 @@ def build_skill_card(skill: dict[str, object]) -> dict[str, object]:
         "markdown": markdown,
     }
 
-def _execute_skill(skill_name: str, args: dict[str, object], confirmed: bool, provider: str, model: str, tools_dir: Path, origin: str = "direct", allowlisted: bool = True) -> dict[str, object]:
+def _execute_skill(skill_name: str, args: dict[str, object], confirmed: bool, provider: str, model: str, tools_dir: Path,
+                   origin: str = "direct", allowlisted: bool = True, *, tool_enabled=None) -> dict[str, object]:
     # Circular dependency mitigation
     from tools import execute_external, load_tool_definition, builtin_tools_dir
     
@@ -243,6 +244,8 @@ def _execute_skill(skill_name: str, args: dict[str, object], confirmed: bool, pr
     config = parser.parse_skill(definition)
 
     def engine_execute_tool(tool_name: str, tool_args: dict[str, Any]) -> Any:
+        if tool_enabled is not None and not tool_enabled(tool_name):
+            raise ValueError(f"Tool {tool_name} is disabled for this session")
         tool_home = tools_dir / tool_name
         if not tool_home.is_dir():
             # Try builtin tools
@@ -300,10 +303,12 @@ def _execute_skill(skill_name: str, args: dict[str, object], confirmed: bool, pr
     }, policy_request, policy_result)
 
 
-def execute_skill(skill_name: str, args: dict[str, object], confirmed: bool, provider: str, model: str, tools_dir: Path, origin: str = "direct", allowlisted: bool = True) -> dict[str, object]:
+def execute_skill(skill_name: str, args: dict[str, object], confirmed: bool, provider: str, model: str, tools_dir: Path,
+                  origin: str = "direct", allowlisted: bool = True, *, tool_enabled=None) -> dict[str, object]:
     """Execute a skill and record a bounded outcome without changing its API."""
     try:
-        envelope = _execute_skill(skill_name, args, confirmed, provider, model, tools_dir, origin, allowlisted)
+        envelope = _execute_skill(skill_name, args, confirmed, provider, model, tools_dir, origin, allowlisted,
+                                  tool_enabled=tool_enabled)
     except Exception as exc:
         try:
             get_default_knowledge_store().record_skill_execution(

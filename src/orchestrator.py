@@ -272,7 +272,7 @@ class DPEFOrchestrator:
                         checkpoint()
             if step and hasattr(observer, "on_continuation"):
                 observer.on_continuation(steering)
-            available = (declaration,) if step < self.max_steps else ()
+            available = (declaration,) if indexed and step < self.max_steps else ()
             if session.head != last_compaction_probe and auto_compact and estimated_tokens(messages) > limit:
                 try:
                     if compact(session, provider, model, keep=keep, cancelled=options.get("cancelled"),
@@ -478,6 +478,8 @@ class DPEFOrchestrator:
         args = action.get('args', {})
 
         resources = getattr(self, "resources", None)
+        if resources is not None and (resources.no_tools or action_type == "tool" and not resources.tool_enabled(action_name)):
+            return {"ok": False, "error": "Tool or skill is disabled for this session"}
         if resources is not None and action_name.startswith("skill:") and action_type == "skill":
             name = action_name.removeprefix("skill:")
             record = resources.skills.get(name)
@@ -534,7 +536,9 @@ class DPEFOrchestrator:
 
         try:
             if action_type == "skill":
-                result = self.execute_skill_func(action_name, args, confirmed, provider, model, self.tools_dir, origin="orchestrator", allowlisted=allowlisted)
+                options = {"tool_enabled": resources.tool_enabled} if resources is not None else {}
+                result = self.execute_skill_func(action_name, args, confirmed, provider, model, self.tools_dir,
+                                                 origin="orchestrator", allowlisted=allowlisted, **options)
             else:
                 result = self.execute_tool_func(action_name, args, confirmed, provider, model, self.tools_dir, self.knowledge_store, origin="orchestrator", allowlisted=allowlisted)
             return result
@@ -648,6 +652,9 @@ Output ONLY a JSON block for the next action:
 """
 
     def _build_capability_index(self) -> dict[str, Any]:
+        resources = getattr(self, "resources", None)
+        if resources is not None and resources.no_tools:
+            return {"selectionRules": None, "candidates": []}
         tools = list_tool_definitions(self.tools_dir)
         skills = list_skill_bundles(self.skills_dir)
         full_index = build_dispatch_index(tools, skills)
@@ -683,12 +690,13 @@ Output ONLY a JSON block for the next action:
                 "priority": 10 # MCP tools are generally high utility
             })
 
-        resources = getattr(self, "resources", None)
         if resources is not None:
             summarized_candidates.extend({"kind": "skill", "name": f"skill:{name}", "summary": record[0]}
                                          for name, record in resources.skills.items())
             summarized_candidates.extend({"kind": "tool", "name": f"extension:{name}", "summary": tool[0]}
                                          for name, tool in resources.tools.items())
+            summarized_candidates = [candidate for candidate in summarized_candidates
+                                     if candidate["kind"] != "tool" or resources.tool_enabled(candidate["name"])]
         
         return {
             "selectionRules": full_index.get("selectionRules"),
