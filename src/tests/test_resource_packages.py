@@ -56,6 +56,53 @@ class ResourcePackageTest(unittest.TestCase):
         return self.cli("--no-mcp", "--no-session", "--knowledge-dir", self.root / "knowledge",
                         "-p", "chat", "/release").strip()
 
+    def test_resource_layer_precedence_merges_settings_and_tracks_winning_sources(self):
+        package = self.package(self.root / "package", "1")
+        pi = self.project / ".pi"
+        corps = self.project / ".corps"
+
+        def layer(directory, label, settings):
+            for subdir in ("prompts", "skills/check"):
+                (directory / subdir).mkdir(parents=True, exist_ok=True)
+            (directory / "prompts" / "outline.md").write_text(f"{label} prompt", encoding="utf-8")
+            (directory / "skills" / "check" / "SKILL.md").write_text(f"{label} skill", encoding="utf-8")
+            (directory / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+
+        layer(self.home, "user", {"retry": {"enabled": False, "maxRetries": 2, "baseDelayMs": 80},
+                                  "compaction": {"enabled": False}, "enabledModels": ["user"], "fallback": {"a": 1}})
+        layer(package, "package", {"retry": {"baseDelayMs": 50}, "enabledModels": ["package"]})
+        layer(pi, "Pi project", {"retry": {"maxRetries": 4}, "fallback": None})
+        layer(corps, "corps project", {"retry": {"enabled": True}, "enabledModels": []})
+        self.store.install(package)
+
+        def assert_source(resources, directory, label, scope):
+            self.assertEqual(resources.slash_prompt("outline", ""), f"{label} prompt")
+            self.assertIn(f"{label} skill", resources.slash_prompt("skill:check", "request"))
+            commands = {command["name"]: command["sourceInfo"] for command in resources.list_commands()}
+            self.assertEqual(Path(commands["outline"]["path"]), directory / "prompts" / "outline.md")
+            self.assertEqual(Path(commands["skill:check"]["path"]), directory / "skills" / "check" / "SKILL.md")
+            self.assertEqual(commands["outline"]["scope"], scope)
+
+        untrusted = Resources(self.project, config_home=self.home)
+        installed = untrusted.packages()[0]
+        assert_source(untrusted, installed, "package", "user")
+        self.assertEqual(untrusted.settings["retry"], {"enabled": False, "maxRetries": 2, "baseDelayMs": 50})
+
+        trusted = Resources(self.project, config_home=self.home, trust_project=True)
+        assert_source(trusted, corps, "corps project", "project")
+        self.assertEqual(trusted.settings, {"retry": {"enabled": True, "maxRetries": 4, "baseDelayMs": 50},
+                                            "compaction": {"enabled": False}, "enabledModels": [], "fallback": None})
+        (corps / "settings.json").write_text("[]", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "must contain an object"):
+            trusted.reload()
+        assert_source(trusted, corps, "corps project", "project")
+        self.assertTrue(trusted.settings["retry"]["enabled"])
+        for relative_path in ("settings.json", "prompts/outline.md", "skills/check/SKILL.md"):
+            (corps / relative_path).unlink()
+        trusted.reload()
+        assert_source(trusted, pi, "Pi project", "project")
+        self.assertEqual(trusted.settings["retry"], {"enabled": False, "maxRetries": 4, "baseDelayMs": 50})
+
     def test_cli_install_update_failed_update_disable_enable_remove(self):
         source = self.package(self.root / "src", "1.0")
         self.cli("package", "install", source)

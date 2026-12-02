@@ -69,6 +69,8 @@ RPC 客户端可发送 `{"type":"bash","id":"check","command":"pwd"}`，命令�
 
 工作区指令每个目录只选一份，优先级从高到低为 `AGENTS.override.md`、`AGENTS.md`、`AGENTS.MD`、`CLAUDE.md`、`CLAUDE.MD`。先加载用户配置目录，再从祖先目录到当前目录。嵌套 Git worktree 有同名指令时会取代主仓库那一份。用 `--no-context-files` 或 `-nc` 跳过这类指令文件。受信任资源层的 `SYSTEM.md` 和 `APPEND_SYSTEM.md` 仍会加载。
 
+资源按用户配置、已启用的资源包、受信任项目的 `.pi`、受信任项目的 `.corps` 的顺序加载。同名 Skill 和提示模板使用后加载的版本。`settings.json` 的对象按字段递归合并，数组和单值由后加载的值整体覆盖。例如项目只设置 `retry.maxRetries` 时，仍会继承用户设置的 `retry.baseDelayMs`。
+
 ### Python 扩展
 
 将下面的文件保存为 `.corps/extensions/confirm_write.py`，在该项目下运行 `python src/main.py --trust-project`。模型请求 `write-file` 时，扩展会在原有工具权限检查之前询问用户。

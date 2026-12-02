@@ -67,6 +67,16 @@ def linked_worktree_parent(project):
         return None
 
 
+def merge_settings(base, overrides):
+    merged = base.copy()
+    for key, value in overrides.items():
+        previous = merged.get(key)
+        if isinstance(previous, dict) and isinstance(value, dict):
+            value = merge_settings(previous, value)
+        merged[key] = value
+    return merged
+
+
 class Resources:
     def __init__(self, directory=None, *, trust_project=False, extensions=(), load_extensions=True,
                  config_home=None, package_records=None, load_context_files=True):
@@ -131,7 +141,7 @@ class Resources:
                 parsed = json.loads(load_text(settings))
                 if not isinstance(parsed, dict):
                     raise ValueError("settings.json must contain an object")
-                self.settings.update(parsed)
+                self.settings = merge_settings(self.settings, parsed)
             keys = directory / "keybindings.json"
             if keys.is_file():
                 configured = json.loads(load_text(keys))
