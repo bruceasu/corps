@@ -1,7 +1,7 @@
 # FD-161: corps 补齐 pi 的 OAuth、包生态与协议兼容
 
 **Status:** In Progress
-**Revision:** 26
+**Revision:** 27
 **Priority:** Medium
 **Evidence policy:** Markdown
 **Review policy:** Independent
@@ -17,8 +17,28 @@ FD-160 交付 Python 原生的交互、会话、上下文、基本扩展与程�
 - [ ] 1.3 把剩余 RPC 命令、完整事件次序、扩展 UI 与会话 JSONL 格式做成兼容测试。继续等价覆盖会话选择器、剪贴板图片、异步键位、外部编辑器、使用量与费用和分享入口。上传使用显式审核及授权。
 - [ ] 1.4 对工作区指令、资源层、模型和 MCP 配置、内置工具及 Windows/Linux/macOS 做上游行为对照。覆盖主路径和失败恢复。
 
+## 收尾验收
+
+核心交付以 Python CLI 的日常使用、Pi 1.0.2 行为对照及独立复审为准。需要外部服务或设备的验收单列，完成状态按实测证据更新。
+
+| 验收项 | 通过条件 | 当前状态 |
+| --- | --- | --- |
+| 扩展和资源 | Python 扩展可安装、更新、回退并重载。覆盖项目授权，核对 27 个扩展 UI 方法的主要行为。 | Windows 现有扩展和资源回归通过。 |
+| RPC 和会话交换 | 同一客户端驱动两套本地进程，核对核心命令、事件顺序、会话恢复和 JSONL 交换。 | Windows 现有进程对照通过。剩余行为见 1.3。 |
+| 配置和内置工具 | 核对指令、资源、模型和工具选择，验证有效覆盖、禁用和异常配置回退。 | 指令及资源已验。内置工具选择待核对。 |
+| MCP | 本机 stdio 服务可握手、列出工具、调用并在启动失败后恢复。 | Windows 本机通过。HTTP 和 OAuth 仍待后续对照。 |
+| 独立复审 | 审查核心变更及其验收证据，修正阻塞问题。 | 核心验收结束后执行。 |
+
+| 依赖外部条件的项目 | 所需条件 |
+| --- | --- |
+| 真实供应商认证和订阅 | 各服务的测试账号、订阅权限和真实刷新验收授权 |
+| 跨平台终端 | Linux、macOS 及相应实体终端，用于剪贴板和键盘行为验收 |
+| 分享上传 | 测试接收端与单独的上传授权 |
+
 ## Verification
 
+- Revision 27 在 Pi 1.0.2 临时副本按 npm 锁文件安装依赖，执行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli test_resource_packages test_github_mcp`。118 项均执行，117 项首轮通过。首轮使用最新公开模型数据，模型目录用例收到 88 个模型而预期为 91。按 Pi 的 `nix/model-catalog.json` 下载并校验 SHA-256 后，对锁定目录单独重跑该用例，91 个模型逐项通过。新增测试文件通过内存编译。进程对照使用本地合成数据和回环服务。
+- Revision 27 用真实 MCP SDK 子进程验证 stdio。先用不存在的脚本触发启动失败，再在同一管理器加载有效配置，完成握手、发现工具、回显调用及会话清理。仅使用临时目录和合成输入。
 - Revision 26 执行 `.venv/Scripts/python.exe -B -m unittest test_pi_rpc_compat test_pi_runtime test_python_extensions test_native_agent_loop test_oauth_cli test_resource_packages test_github_mcp`。89 项通过，28 项需要 Pi 临时副本的用例跳过。五个变更的 Python 文件通过内存编译。真实 MCP 服务器握手、模型服务调用、上游进程对照、Linux 和 macOS 尚待实测。
 - Revision 26 对照 Pi 1.0.2 的本地模型及 MCP 配置文档和加载源码。离线用例验证两种环境变量引用、凭据不出现在模型列表、未信任项目隔离、同名 stdio 配置覆盖、停用与重新启用、旧环境变量配置回退，以及错误诊断不输出配置值。使用显式配置目录时不要求可用的系统家目录。
 - Revision 25 对照 Pi 1.0.2 的项目资源冲突用例以及设置对象合并逻辑。Windows 用用户目录、安装包、`.pi` 和 `.corps` 同时验证设置继承、数组和空值覆盖、Skill 和提示模板的内容与来源。项目未经信任时采用已启用资源包。无效设置使重载失败并保留原资源，删除覆盖后回退至低优先级来源。

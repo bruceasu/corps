@@ -672,6 +672,66 @@ class PiRuntimeTest(unittest.TestCase):
             self.assertNotIn("test-secret", errors.getvalue())
             self.assertFalse(trusted.sessions)
 
+    def test_configured_mcp_stdio_handshake_and_recovery(self):
+        import asyncio
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from _runtime.mcp_runtime import _MCP_AVAILABLE, MCPManager
+
+        if not _MCP_AVAILABLE:
+            self.skipTest("MCP SDK is unavailable")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            server = root / "fixture.py"
+            server.write_text(
+                "from mcp.server.fastmcp import FastMCP\n"
+                "mcp = FastMCP('fixture')\n"
+                "@mcp.tool()\n"
+                "def echo(value: str) -> str:\n"
+                "    return value\n"
+                "mcp.run(transport='stdio')\n",
+                encoding="utf-8",
+            )
+            config = root / "mcp.json"
+            manager = MCPManager()
+
+            def load(script):
+                config.write_text(json.dumps({"mcpServers": {"fixture": {
+                    "command": sys.executable, "args": ["-B", str(script)],
+                }}}), encoding="utf-8")
+                manager.load_config(root)
+                return manager.server_params["fixture"]
+
+            async def exercise():
+                manager._loop = asyncio.get_running_loop()
+                with redirect_stderr(StringIO()) as errors:
+                    failure = load(root / "absent.py")
+                    await asyncio.wait_for(manager._run_session("fixture", failure), 8)
+                    self.assertIn("connection error", errors.getvalue())
+                    self.assertFalse(manager.sessions)
+
+                params = load(server)
+                task = asyncio.create_task(manager._run_session("fixture", params))
+                try:
+                    async def ready():
+                        while "fixture" not in manager.sessions:
+                            if task.done():
+                                self.fail("MCP session ended before the handshake")
+                            await asyncio.sleep(0.02)
+
+                    await asyncio.wait_for(ready(), 8)
+                    tools = await asyncio.to_thread(manager.list_tools)
+                    self.assertEqual([tool["name"] for tool in tools], ["mcp_fixture_echo"])
+                    result = await asyncio.to_thread(manager.call_tool, "fixture", "echo", {"value": "offline"})
+                    self.assertTrue(result["ok"])
+                    self.assertEqual(result["output"], "offline")
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                self.assertFalse(manager.sessions)
+
+            asyncio.run(exercise())
+
     def test_rpc_prompt_acceptance_precedes_execution_events(self):
         output = io.StringIO()
         write = json_writer(output)
