@@ -17,6 +17,37 @@
 - **Execution (执行)**：调用 Python 编写的原子 Tools 或复合 Skills。
 - **Feedback (反馈)**：实时分析结果，自动调整后续决策路径。
 
+## 作为个人秘书的推理核心
+
+个人秘书通过 [`src/secretary_bridge.py`](src/secretary_bridge.py) 直接运行本项目的 `DPEFOrchestrator`。两边共用 [原生回合规则](src/corps_core.py)、模型结果类型、工具批次及调用编号检查。秘书保管模型连接、私库、授权和回执。两个 Python 环境通过本机标准输入输出交换有限的 JSON 消息，无需打开网络端口。
+
+秘书按以下顺序定位包含 `src/secretary_bridge.py` 的项目，启动目录和盘符不影响查找。
+
+1. 已设置 `AIW_CORPS_HOME` 时，只使用它指定的项目绝对路径。路径无效时提示修正。
+2. 未设置时，先找与 `aiw-de` 同级的 `corps`。
+3. 上一位置没有入口时，再找与 `personal-secretary` 同级的 `corps`，即 `aiw-de/corps`。
+
+可以用 `AIW_CORPS_PYTHON` 指定解释器绝对路径。未指定时优先使用选中项目的 `.venv`。源码版还可以使用秘书当前的 Python，前提是已安装 Corps 依赖。打包版从应用程序所在文件夹定位，需要项目虚拟环境或指定的 Python。运行开始后会核对项目和解释器的位置，等待批准期间不会改用另一处安装。
+
+更新代码后重启个人服务即可。没有第二份 Corps 源码，也不需要另起常驻服务。主回合使用秘书所选的模型。CLI 的供应商、账单来源和全局记忆不会自动接管会话。
+
+简单问题可直接回答。复杂任务用 `corps_plan` 保存步骤和完成条件。已规划、有多次工具结果或完成多步工作流的任务有独立的核对回合，受原有预算约束。核对回合关闭工具。默认只对秘书按工作范围选出的记忆排序。读取 Corps 历史记忆必须另外确认。
+
+[`src/secretary_actions.py`](src/secretary_actions.py) 用真实能力目录处理 `corps_catalog` 和 `corps_execute`。每个新增工具、子代理模型请求和工作流步骤都要单独批准。恢复时利用原回执重建步骤，执行前重新核对参数和来源。目录查询不会载入扩展代码或连接 MCP。审批适用于展示的那次调用。本机命令、插件和 MCP 服务拥有其进程权限，调用内部的行为没有操作系统级隔离。
+
+在 Corps 根目录使用本项目的 Python 环境运行以下离线测试。
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path 'src/tests').Path
+& '.\.venv\Scripts\python.exe' -B -m unittest test_corps_core test_native_agent_loop test_secretary_bridge test_run_command_safety
+```
+
+在 aiw-de 根目录使用秘书的 Python 环境验证新旧运行及授权。
+
+```powershell
+python -B tests/secretary/test_corps_brain.py
+```
+
 ## 工作流 (Workflow)
 
 交互式 CLI 使用可流式接收原生工具的模型时，普通问题直接回答；需要工具时，模型收到匹配调用 ID 的结果。工具执行仍经过既有授权。同一用户回合内、参数相同的操作只尝试一次。OpenAI、DeepSeek、Groq、Ollama、Anthropic、Gemini 以及用户配置的兼容端点可以使用此入口。轮换模式使用下面的 Checklist 流程。

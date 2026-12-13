@@ -102,21 +102,15 @@ def prompt_confirmation(cmd: str) -> bool:
         print(f"\n❌ Confirmation failed: {e}", file=sys.stderr)
         return False
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Execute a shell command.")
-    parser.add_argument("--command", required=True)
-    args = parser.parse_args()
-
-    cmd = args.command.strip()
+def execute(command, confirm):
+    cmd = command.strip()
     if not cmd:
-        emit_result(failure("run-command", "Empty command"))
-        sys.exit(1)
+        return failure("run-command", "Empty command"), 1
     
     # 1. Critical Blacklist (Always Refuse)
     critical_dangerous = ["rm -rf /", "mkfs", "dd if=", "format ", "shutdown", "reboot", "> /dev/"]
     if any(d in cmd.lower() for d in critical_dangerous):
-        emit_result(failure("run-command", "❌ Refused: command is on the critical disaster blacklist."))
-        sys.exit(1)
+        return failure("run-command", "❌ Refused: command is on the critical disaster blacklist."), 1
 
     # 2. Safety Classification
     is_safe = is_completely_safe(cmd)
@@ -135,14 +129,12 @@ def main() -> None:
 
     if base_cmd not in whitelist:
         # If not in whitelist, we MUST confirm even if it 'looks' safe
-        if not prompt_confirmation(cmd):
-            emit_result(failure("run-command", "❌ Execution cancelled by user."))
-            sys.exit(1)
+        if not confirm(cmd):
+            return failure("run-command", "❌ Execution cancelled by user."), 1
     elif not is_safe:
         # Whitelisted but NOT read-only (e.g., git commit, pip install) -> MUST confirm
-        if not prompt_confirmation(cmd):
-            emit_result(failure("run-command", "❌ Execution cancelled by user (modifying command)."))
-            sys.exit(1)
+        if not confirm(cmd):
+            return failure("run-command", "❌ Execution cancelled by user (modifying command)."), 1
 
     # 4. Execution
     try:
@@ -156,20 +148,28 @@ def main() -> None:
         output = output.strip() or "(No output)"
         
         if result.returncode == 0:
-            emit_result(success("run-command", output, {
+            return success("run-command", output, {
                 "command": cmd,
                 "exitCode": result.returncode
-            }))
+            }), 0
         else:
-            emit_result(failure("run-command", f"Command failed with exit code {result.returncode}\n{output}"))
-            sys.exit(result.returncode)
+            return failure("run-command", f"Command failed with exit code {result.returncode}\n{output}"), result.returncode
             
     except subprocess.TimeoutExpired:
-        emit_result(failure("run-command", "❌ Command timed out (30s)"))
-        sys.exit(1)
+        return failure("run-command", "❌ Command timed out (30s)"), 1
     except Exception as e:
-        emit_result(failure("run-command", f"❌ Error executing command: {e}"))
-        sys.exit(1)
+        return failure("run-command", f"❌ Error executing command: {e}"), 1
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Execute a shell command.")
+    parser.add_argument("--command", required=True)
+    args = parser.parse_args()
+    envelope, code = execute(args.command, prompt_confirmation)
+    emit_result(envelope)
+    if code:
+        sys.exit(code)
+
 
 if __name__ == "__main__":
     main()

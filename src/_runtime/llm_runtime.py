@@ -8,6 +8,7 @@ from enum import Enum
 from typing import Optional, List, Dict, Any
 from pathlib import Path
 from _runtime.model_catalog import CHAT_ENDPOINTS, chat_base_url, endpoint, thinking_efforts
+from corps_core import LlmResult, LlmToolCall
 
 try:
     from openai import OpenAI
@@ -39,14 +40,6 @@ class LlmInvocationError(RuntimeError):
         super().__init__(message)
         self.kind = kind
         self.retry_after = retry_after
-
-
-@dataclass(frozen=True)
-class LlmToolCall:
-    id: str
-    name: str
-    arguments: str
-    provider_part: Optional[Dict[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -146,20 +139,6 @@ class LlmRequest:
     @property
     def user_prompt(self) -> str:
         return "\n".join(message.content for message in self.messages if message.role != "system")
-
-
-@dataclass
-class LlmResult:
-    text: str
-    provider: str
-    model: str
-    latency_ms: int
-    finish_reason: str = "unknown"
-    usage: Dict[str, int] = field(default_factory=dict)
-    request_id: str = ""
-    retry_trace: List[Dict[str, str]] = field(default_factory=list)
-    tool_calls: tuple[LlmToolCall, ...] = ()
-    reasoning: Optional[str] = None
 
 
 @dataclass

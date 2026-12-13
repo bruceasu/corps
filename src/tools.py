@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.request
@@ -469,6 +470,45 @@ def dispatch_capability(user_instruction: str, tools_dir: Path, provider: str, m
     return execute_tool_dispatch(name, args, confirm, provider, model, tools_dir)
 
 
+def external_command(tool_name, tool_home, definition, args, origin):
+    """Build the same argv for an approval preview and its eventual dispatch."""
+    tool_spec = definition["tool"]
+    program = str(tool_spec.get("program") or "")
+    if not program:
+        raise ValueError("Missing external command program")
+    command = resolve_launcher(program)
+    scripts_dir = runtime_dir().parent
+    tokens = tool_spec.get("args") or []
+    if origin != "secretary":
+        return command + [render_token(str(token), args, tool_home, scripts_dir) for token in tokens]
+    # Resolve only placeholders in the definition. Never expand text supplied as a value.
+    values = {**args, "toolHome": str(tool_home), "pythonScriptsDir": str(scripts_dir), "pythonHome": str(scripts_dir)}
+    for token in tokens:
+        command.append(re.sub(r"\$\{([^}]+)\}", lambda m: str(values.get(m[1], "")), str(token)))
+    if tool_home.parent != builtin_tools_dir():
+        return command
+    # These wrappers declare named inputs but only specify the entry point in YAML.
+    if tokens == ["./run.py"]:
+        # The private store may serialize object keys in a different order.
+        for key in sorted(args):
+            value = args[key]
+            if value in (None, ""):
+                continue
+            if tool_name in {"mysql-client", "pgsql-client"}:
+                flag = "FilePath" if key == "file" else key[0].upper() + key[1:]
+                command.extend(["-" + flag, str(value)])
+            elif tool_name in {"playwright-cli", "import-control-file-generator", "import-tool"}:
+                flag = re.sub(r"([A-Z])", r"-\1", key).lower()
+                command.append("--" + flag + "=" + str(value))
+    if tool_name == "rg":
+        command.insert(-1, "--")
+        command.append(str(args.get("path") or Path.cwd()))
+    if tool_name == "fzf":
+        # The secretary has no interactive terminal and never runs a preview shell.
+        command = [program, "--filter", str(args.get("query", ""))]
+    return command
+
+
 def execute_external(tool_name: str, tool_home: Path, definition: dict[str, object], args_json: str, confirmed: bool,
                      provider: str, model: str, origin: str = "direct") -> dict[str, object]:
     tool_spec = definition.get("tool")
@@ -510,14 +550,7 @@ def execute_external(tool_name: str, tool_home: Path, definition: dict[str, obje
         }
 
     scripts_dir = runtime_dir().parent
-    command: list[str] = []
-    program = str(tool_spec.get("program") or "")
-    if not program:
-        raise ValueError("Missing external command program")
-    command.extend(resolve_launcher(program))
-    for token in tool_spec.get("args") or []:
-        rendered = render_token(str(token), args, tool_home, scripts_dir)
-        command.append(rendered)
+    command = external_command(tool_name, tool_home, definition, args, origin)
 
     # Inject PYTHONPATH to include _runtime and scripts_dir for external tools
     env = os.environ.copy()
@@ -534,8 +567,10 @@ def execute_external(tool_name: str, tool_home: Path, definition: dict[str, obje
     else:
         env["PYTHONPATH"] = new_pythonpath
 
-    completed = subprocess.run(command, cwd=str(tool_home), stdin=subprocess.DEVNULL if origin == "orchestrator" else None,
-                               capture_output=True, text=True, env=env)
+    io = {"stdin": subprocess.DEVNULL} if origin in {"orchestrator", "secretary"} else {}
+    if origin == "secretary" and tool_home == builtin_tools_dir() / "fzf":
+        io = {"input": str(args.get("input", ""))}
+    completed = subprocess.run(command, cwd=str(tool_home), capture_output=True, text=True, env=env, **io)
     stdout = (completed.stdout or "").strip()
     stderr = (completed.stderr or "").strip()
     if stdout.startswith("{") and stdout.endswith("}"):
