@@ -9,3 +9,5 @@ yt-dlp>=2026.03.17
 rich>=15.0.0
 openai>=1.0.0
 mcp>=1.0.0
+# Optional embedded ChatGPT login verification.
+PyJWT[crypto]

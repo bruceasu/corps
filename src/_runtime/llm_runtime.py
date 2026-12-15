@@ -4,42 +4,19 @@ import random
 import requests
 import time
 from dataclasses import dataclass, field
-from enum import Enum
 from typing import Optional, List, Dict, Any
 from pathlib import Path
 from _runtime.model_catalog import CHAT_ENDPOINTS, chat_base_url, endpoint, thinking_efforts
 from corps_core import LlmResult, LlmToolCall
+from _runtime.clients import anthropic, gemini, openai_compatible
+from _runtime.clients.openai_compatible import chat_usage as _usage_dict, read_chat_stream as _read_native_stream
+from _runtime.llm_types import LlmErrorKind, LlmInvocationError, ProviderResponse
 
 try:
     from openai import OpenAI
 except ImportError:
     # Fallback for environments where openai is not yet installed
     OpenAI = None
-
-
-class LlmErrorKind(str, Enum):
-    """Stable failure categories used by the invocation policy."""
-
-    AUTHENTICATION = "authentication"
-    AUTHORIZATION = "authorization"
-    INVALID_REQUEST = "invalid_request"
-    MODEL_UNAVAILABLE = "model_unavailable"
-    RATE_LIMIT = "rate_limit"
-    CONTEXT_OVERFLOW = "context_overflow"
-    TRANSIENT = "transient"
-    CANCELLED = "cancelled"
-    SAFETY = "safety"
-    MALFORMED_RESPONSE = "malformed_response"
-    UNKNOWN = "unknown"
-
-
-class LlmInvocationError(RuntimeError):
-    """An invocation error with a policy-relevant classification."""
-
-    def __init__(self, message: str, kind: LlmErrorKind = LlmErrorKind.UNKNOWN, retry_after: Optional[float] = None):
-        super().__init__(message)
-        self.kind = kind
-        self.retry_after = retry_after
 
 
 @dataclass(frozen=True)
@@ -141,19 +118,6 @@ class LlmRequest:
         return "\n".join(message.content for message in self.messages if message.role != "system")
 
 
-@dataclass
-class ProviderResponse:
-    """Raw adapter result before the runtime applies invocation policy."""
-
-    text: str
-    provider: str
-    model: str
-    finish_reason: str = "unknown"
-    usage: Dict[str, int] = field(default_factory=dict)
-    request_id: str = ""
-    tool_calls: tuple[LlmToolCall, ...] = ()
-    reasoning: Optional[str] = None
-
 
 _REQUESTS_SESSION = requests.Session()
 _OPENAI_CLIENTS: Dict[tuple[str, str], Any] = {}
@@ -164,36 +128,6 @@ def _timeout_seconds() -> float:
         return max(1.0, float(os.getenv("CORPS_LLM_TIMEOUT_SECONDS", "120")))
     except ValueError:
         return 120.0
-
-
-def _request_headers(response: Any) -> str:
-    headers = getattr(response, "headers", {}) or {}
-    return str(headers.get("x-request-id") or headers.get("request-id") or "")
-
-
-def _usage_dict(usage: Any) -> Dict[str, int]:
-    if usage is None:
-        return {}
-    def field(obj, key):
-        return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
-    values: Dict[str, int] = {}
-    for source, target in (("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens"), ("total_tokens", "total_tokens")):
-        value = field(usage, source)
-        if type(value) is int and value >= 0:
-            values[target] = value
-    details = field(usage, "prompt_tokens_details")
-    cached = field(details, "cached_tokens")
-    if cached is None:
-        cached = field(usage, "prompt_cache_hit_tokens")
-    if cached is None:
-        cached = field(usage, "cached_tokens")
-    for target, value in (("cache_read_input_tokens", cached), ("cache_creation_input_tokens", field(details, "cache_write_tokens")),
-                          ("reasoning_tokens", field(field(usage, "completion_tokens_details"), "reasoning_tokens"))):
-        if type(value) is int and value >= 0:
-            values[target] = value
-    if "input_tokens" in values:
-        values["input_tokens"] = max(0, values["input_tokens"] - values.get("cache_read_input_tokens", 0) - values.get("cache_creation_input_tokens", 0))
-    return values
 
 
 def classify_exception(exc: BaseException) -> LlmErrorKind:
@@ -295,97 +229,14 @@ def get_rotator():
     return _rotator
 
 def call_anthropic_response(api_key: str, model: str, prompt: str, system_prompt: str = "") -> ProviderResponse:
-    url = "https://api.anthropic.com/v1/messages"
-    headers = {
-        "Content-Type": "application/json",
-        "x-api-key": api_key,
-        "anthropic-version": "2023-06-01",
-    }
-    body = {
-        "model": model,
-        "max_tokens": 4096,
-        "messages": [{"role": "user", "content": prompt}],
-    }
-    if system_prompt.strip():
-        body["system"] = system_prompt
-        
-    response = _REQUESTS_SESSION.post(url, headers=headers, json=body, timeout=_timeout_seconds())
-    response.raise_for_status()
-    payload = response.json()
-    
-    content = payload.get("content") or []
-    text = str(content[0].get("text") or "") if content else ""
-    usage = payload.get("usage") or {}
-    return ProviderResponse(
-        text=text,
-        provider="anthropic",
-        model=str(payload.get("model") or model),
-        finish_reason=str(payload.get("stop_reason") or "unknown"),
-        usage={key: value for key, value in usage.items() if isinstance(value, int)},
-        request_id=_request_headers(response),
-    )
+    return anthropic.text_response(_REQUESTS_SESSION, _timeout_seconds(), api_key, model, prompt, system_prompt)
 
 
 def call_anthropic(api_key: str, model: str, prompt: str, system_prompt: str = "") -> str:
     return call_anthropic_response(api_key, model, prompt, system_prompt).text
 
 def call_gemini_response(api_key: str, model: str, prompt: str, system_prompt: str = "") -> ProviderResponse:
-    # Native Gemini API via requests
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-    headers = {"Content-Type": "application/json"}
-    
-    body = {
-        "contents": [
-            {
-                "role": "user",
-                "parts": [{"text": prompt}]
-            }
-        ]
-    }
-    if system_prompt.strip():
-        body["system_instruction"] = {
-            "parts": [{"text": system_prompt}]
-        }
-        
-    response = _REQUESTS_SESSION.post(url, headers=headers, json=body, timeout=_timeout_seconds())
-    if response.status_code != 200:
-        # Fallback for models that might not support system_instruction
-        if "system_instruction" in response.text:
-            new_prompt = f"System Instruction:\n{system_prompt}\n\nUser Prompt:\n{prompt}"
-            body = {
-                "contents": [{"role": "user", "parts": [{"text": new_prompt}]}]
-            }
-            response = _REQUESTS_SESSION.post(url, headers=headers, json=body, timeout=_timeout_seconds())
-        
-    response.raise_for_status()
-    payload = response.json()
-    
-    candidates = payload.get("candidates") or []
-    candidate = candidates[0] if candidates else {}
-    content = candidate.get("content") or {}
-    parts = content.get("parts") or []
-    text = str(parts[0].get("text") or "") if parts else ""
-    usage = payload.get("usageMetadata") or {}
-    normalized_usage = {
-        "input_tokens": value for key, value in usage.items()
-        if key == "promptTokenCount" and isinstance(value, int)
-    }
-    normalized_usage.update({
-        "output_tokens": value for key, value in usage.items()
-        if key == "candidatesTokenCount" and isinstance(value, int)
-    })
-    normalized_usage.update({
-        "total_tokens": value for key, value in usage.items()
-        if key == "totalTokenCount" and isinstance(value, int)
-    })
-    return ProviderResponse(
-        text=text,
-        provider="gemini",
-        model=model,
-        finish_reason=str(candidate.get("finishReason") or "unknown"),
-        usage=normalized_usage,
-        request_id=_request_headers(response),
-    )
+    return gemini.text_response(_REQUESTS_SESSION, _timeout_seconds(), api_key, model, prompt, system_prompt)
 
 
 def call_gemini(api_key: str, model: str, prompt: str, system_prompt: str = "") -> str:
@@ -405,7 +256,7 @@ def _compatible_connection(provider, model):
         raise ValueError("Select a model declared for the custom provider")
     api_key = os.getenv(key_name, "") if key_name else ""
     if not api_key and oauth:
-        from auth_cli import access_token
+        from _runtime.auth.oauth import access_token
         api_key = access_token(provider, expected_resource=base)
     return api_key, base, selected_model
 
@@ -445,7 +296,7 @@ def _generate_single_llm(provider: str, model: str, prompt: str, system_prompt: 
         messages.append({"role": "system", "content": system_prompt})
     messages.append({"role": "user", "content": prompt})
     
-    response = client.chat.completions.create(
+    response = openai_compatible.chat_completion(client,
         model=model,
         messages=messages,
         temperature=0,
@@ -478,13 +329,8 @@ def _generate_single_response(
             raise ValueError("Missing ANTHROPIC_API_KEY")
         selected_model = model or "claude-3-sonnet-20240229"
         if native_messages is not None:
-            from _runtime.anthropic_native import anthropic_request, anthropic_response
-            streaming = on_delta is not None or cancelled is not None
-            body = anthropic_request(selected_model, native_messages, native_tools, streaming)
-            with _REQUESTS_SESSION.post("https://api.anthropic.com/v1/messages", json=body, stream=streaming,
-                    headers={"x-api-key": api_key, "anthropic-version": "2023-06-01"}, timeout=_timeout_seconds()) as response:
-                response.raise_for_status()
-                return anthropic_response(response, selected_model, streaming, on_delta, cancelled)
+            return anthropic.conversation_response(_REQUESTS_SESSION, _timeout_seconds(), api_key, selected_model,
+                                                 native_messages, native_tools, on_delta, cancelled)
         return call_anthropic_response(api_key, selected_model, prompt, system_prompt)
     if provider_name == "gemini":
         api_key = os.getenv("GEMINI_API_KEY", "")
@@ -492,16 +338,8 @@ def _generate_single_response(
             raise ValueError("Missing GEMINI_API_KEY")
         selected_model = model if model and model not in ["gemini", "gemini-pro"] else "gemini-1.5-pro"
         if native_messages is not None:
-            from urllib.parse import quote
-            from _runtime.gemini_native import gemini_request, gemini_response
-            streaming = on_delta is not None or cancelled is not None
-            method = "streamGenerateContent?alt=sse" if streaming else "generateContent"
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{quote(selected_model, safe='')}:{method}"
-            body = gemini_request(native_messages, native_tools)
-            with _REQUESTS_SESSION.post(url, json=body, stream=streaming, headers={"x-goog-api-key": api_key},
-                                        timeout=_timeout_seconds()) as response:
-                response.raise_for_status()
-                return gemini_response(response, selected_model, streaming, on_delta, cancelled)
+            return gemini.conversation_response(_REQUESTS_SESSION, _timeout_seconds(), api_key, selected_model,
+                                               native_messages, native_tools, on_delta, cancelled)
         return call_gemini_response(api_key, selected_model, prompt, system_prompt)
 
     api_key, base_url, selected_model = _compatible_connection(provider_name, model)
@@ -558,9 +396,9 @@ def _generate_single_response(
     if on_delta is not None or cancelled is not None:
         if provider_name == "openai" and base_url.rstrip("/") == "https://api.openai.com/v1":
             create_args["stream_options"] = {"include_usage": True}
-        stream = client.chat.completions.create(**create_args, stream=True)
+        stream = openai_compatible.chat_completion(client, **create_args, stream=True)
         return _read_native_stream(stream, provider_name, selected_model, on_delta, cancelled, on_stream_info)
-    response = client.chat.completions.create(**create_args)
+    response = openai_compatible.chat_completion(client, **create_args)
     choice = response.choices[0] if response.choices else None
     calls = () if choice is None or native_messages is None else tuple(
         LlmToolCall(call.id, call.function.name, call.function.arguments)
@@ -576,72 +414,6 @@ def _generate_single_response(
         reasoning=getattr(choice.message, "reasoning_content", None) if choice and provider_name == "deepseek" else None,
     )
 
-
-def _read_native_stream(stream, provider, model, on_delta, cancelled, on_stream_info=None):
-    text = []
-    calls = {}
-    usage = {}
-    finish = "unknown"
-    text_size = 0
-    reasoning_parts = []
-    reasoning_size = 0
-    response_id = None
-    response_model = None
-    try:
-        for chunk in stream:
-            if cancelled and cancelled():
-                raise LlmInvocationError("Turn cancelled", LlmErrorKind.CANCELLED)
-            choice = chunk.choices[0] if chunk.choices else None
-            reported = _usage_dict(getattr(chunk, "usage", None) or getattr(choice, "usage", None))
-            info = {}
-            if reported:
-                usage.update(reported)
-                info["usage"] = usage
-            if response_id is None and getattr(chunk, "id", None):
-                response_id = info["responseId"] = chunk.id
-            if response_model is None and getattr(chunk, "model", None) and chunk.model != model:
-                response_model = info["responseModel"] = chunk.model
-            if choice is not None and choice.finish_reason:
-                finish = info["rawStopReason"] = choice.finish_reason
-            if info and on_stream_info:
-                on_stream_info(**info)
-            if choice is None:
-                continue
-            delta = choice.delta
-            if delta.content:
-                text_size += len(delta.content)
-                if text_size > 2 * 1024 * 1024:
-                    raise LlmInvocationError("Streamed model text exceeds limits", LlmErrorKind.MALFORMED_RESPONSE)
-                text.append(delta.content)
-                if on_delta:
-                    on_delta("text", delta.content)
-            reasoning = getattr(delta, "reasoning_content", None)
-            if reasoning:
-                if provider == "deepseek":
-                    reasoning_size += len(reasoning)
-                    if reasoning_size > 2 * 1024 * 1024:
-                        raise LlmInvocationError("Streamed reasoning exceeds limits", LlmErrorKind.MALFORMED_RESPONSE)
-                    reasoning_parts.append(reasoning)
-                if on_delta:
-                    on_delta("thinking", reasoning)
-            for part in delta.tool_calls or ():
-                if type(part.index) is not int or not 0 <= part.index < 16:
-                    raise LlmInvocationError("Invalid streamed tool index", LlmErrorKind.MALFORMED_RESPONSE)
-                call = calls.setdefault(part.index, ["", "", ""])
-                if part.id:
-                    call[0] += part.id
-                if part.function:
-                    call[1] += part.function.name or ""
-                    call[2] += part.function.arguments or ""
-                if len(call[0]) > 256 or len(call[1]) > 256 or len(call[2]) > 32768:
-                    raise LlmInvocationError("Streamed tool call exceeds limits", LlmErrorKind.MALFORMED_RESPONSE)
-        if cancelled and cancelled():
-            raise LlmInvocationError("Turn cancelled", LlmErrorKind.CANCELLED)
-        return ProviderResponse("".join(text), provider, model, finish, usage,
-                                tool_calls=tuple(LlmToolCall(*calls[index]) for index in sorted(calls)),
-                                reasoning="".join(reasoning_parts) if reasoning_parts else None)
-    finally:
-        stream.close()
 
 _last_used_info = {"provider": "unknown", "model": "unknown"}
 

@@ -8,6 +8,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from _runtime.application_paths import application_tool_home, application_tools_dir
 
 def runtime_dir() -> Path:
     scripts_dir = os.getenv("CORPS_PYTHON_SCRIPTS_DIR")
@@ -68,6 +69,14 @@ def builtin_tools_dir() -> Path:
     return Path(__file__).resolve().parents[0] / "builtin" / "tools"
 
 
+def builtin_tool_home(name: str) -> Path | None:
+    application = application_tool_home(name)
+    native = builtin_tools_dir() / name
+    if application is not None:
+        return application
+    return native if any((native / ("tool" + ext)).is_file() for ext in (".yaml", ".yml", ".json")) else None
+
+
 def load_tool_definition(tool_home: Path) -> dict[str, object]:
     yaml_path = None
     for candidate in ("tool.yaml", "tool.yml", "tool.json"):
@@ -103,31 +112,17 @@ def list_tool_definitions(tools_dir: Path) -> list[dict[str, object]]:
     seen: set[str] = set()
 
     # Load builtin tools first (cannot be overridden)
-    bdir = builtin_tools_dir()
-    if bdir.is_dir():
-        for child in sorted(bdir.iterdir()):
-            if not child.is_dir():
-                continue
-            try:
-                definition = load_tool_definition(child)
-                name = str(definition.get("name") or child.name)
-                tools.append(definition)
-                seen.add(name)
-            except Exception:
-                continue
-
-    # Then load external tools if they don't override builtin ones
-    if tools_dir.is_dir():
-        for child in sorted(tools_dir.iterdir()):
-            if not child.is_dir():
-                continue
-            name = child.name
-            if name in seen:
+    for directory in dict.fromkeys((application_tools_dir(), builtin_tools_dir(), tools_dir)):
+        if directory is None or not directory.is_dir():
+            continue
+        for child in sorted(directory.iterdir()):
+            if not child.is_dir() or child.name in seen:
                 continue
             try:
                 definition = load_tool_definition(child)
                 tools.append(definition)
-                seen.add(name)
+                seen.add(child.name)
+                seen.add(str(definition.get("name") or child.name))
             except Exception:
                 continue
 
@@ -479,13 +474,17 @@ def external_command(tool_name, tool_home, definition, args, origin):
     command = resolve_launcher(program)
     scripts_dir = runtime_dir().parent
     tokens = tool_spec.get("args") or []
+    application = application_tool_home(tool_name)
     if origin != "secretary":
-        return command + [render_token(str(token), args, tool_home, scripts_dir) for token in tokens]
-    # Resolve only placeholders in the definition. Never expand text supplied as a value.
-    values = {**args, "toolHome": str(tool_home), "pythonScriptsDir": str(scripts_dir), "pythonHome": str(scripts_dir)}
-    for token in tokens:
-        command.append(re.sub(r"\$\{([^}]+)\}", lambda m: str(values.get(m[1], "")), str(token)))
-    if tool_home.parent != builtin_tools_dir():
+        command.extend(render_token(str(token), args, tool_home, scripts_dir) for token in tokens)
+        if tool_home != application:
+            return command
+    else:
+        # Resolve only placeholders in the definition. Never expand text supplied as a value.
+        values = {**args, "toolHome": str(tool_home), "pythonScriptsDir": str(scripts_dir), "pythonHome": str(scripts_dir)}
+        for token in tokens:
+            command.append(re.sub(r"\$\{([^}]+)\}", lambda m: str(values.get(m[1], "")), str(token)))
+    if tool_home != application and tool_home.parent != builtin_tools_dir():
         return command
     # These wrappers declare named inputs but only specify the entry point in YAML.
     if tokens == ["./run.py"]:
@@ -566,6 +565,11 @@ def execute_external(tool_name: str, tool_home: Path, definition: dict[str, obje
         env["PYTHONPATH"] = f"{new_pythonpath}{os.pathsep}{current_pythonpath}"
     else:
         env["PYTHONPATH"] = new_pythonpath
+    if tool_home == application_tool_home(tool_name):
+        env["CORPS_PYTHON_SCRIPTS_DIR"] = s_dir
+        env["CORPS_LEGACY_TOOL_HOME"] = str(builtin_tools_dir() / tool_name)
+        config_root = Path(os.getenv("CORPS_CONFIG_DIR") or Path.home() / ".config" / "corps")
+        env["CORPS_APPLICATION_TOOL_DATA"] = str(config_root.resolve() / "application-data" / tool_name)
 
     io = {"stdin": subprocess.DEVNULL} if origin in {"orchestrator", "secretary"} else {}
     if origin == "secretary" and tool_home == builtin_tools_dir() / "fzf":
@@ -638,12 +642,11 @@ def execute_tool_dispatch(
     allowlisted: bool = True,
     cancelled: bool = False,
 ) -> dict[str, Any]:
-    tool_home = tools_dir / tool_name
+    tool_home = application_tool_home(tool_name) or tools_dir / tool_name
     if not tool_home.is_dir():
         # try builtin tools
-        bdir = builtin_tools_dir()
-        alt = bdir / tool_name
-        if alt.is_dir():
+        alt = builtin_tool_home(tool_name)
+        if alt is not None:
             tool_home = alt
         else:
             request = ExecutionPolicyInput(tool_name, "tool", {}, origin, False, confirmed, cancelled)

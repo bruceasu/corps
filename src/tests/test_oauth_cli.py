@@ -9,7 +9,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from auth_cli import authorization_request, callback_code, credential, exchange, registration_digest
+from _runtime.auth.credential_store import credential
+from _runtime.auth.oauth import access_token, authorization_request, callback_code, exchange, registration_digest
 from _runtime.llm_runtime import _compatible_connection
 from _runtime.pi_session import import_pi_session
 
@@ -35,7 +36,7 @@ class OAuthCliTest(unittest.TestCase):
         response = MagicMock(status_code=200)
         response.__enter__.return_value = response
         response.json.return_value = {"access_token": "synthetic.not-a-secret", "expires_in": 300}
-        with patch("auth_cli.requests.post", return_value=response) as post:
+        with patch("_runtime.auth.oauth.requests.post", return_value=response) as post:
             token = exchange(self.config, grant_type="authorization_code", code="fixture-code")
         self.assertEqual(token["registration"], registration_digest(self.config))
         self.assertFalse(post.call_args.kwargs["allow_redirects"])
@@ -44,7 +45,7 @@ class OAuthCliTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"CORPS_CONFIG_DIR": temp}):
             (Path(temp) / "models.json").write_text(json.dumps({"providers": {"fixture": {
                 "baseUrl": self.config["resource"], "models": ["test-model"], "oauth": self.config}}}), encoding="utf-8")
-            with patch("auth_cli.access_token", return_value="offline-fixture") as access:
+            with patch("_runtime.auth.oauth.access_token", return_value="offline-fixture") as access:
                 self.assertEqual(_compatible_connection("fixture", "test-model"),
                                  ("offline-fixture", self.config["resource"], "test-model"))
             access.assert_called_once_with("fixture", expected_resource=self.config["resource"])
@@ -78,3 +79,20 @@ class OAuthCliTest(unittest.TestCase):
             self.assertEqual(credential("fixture"), data)
             credential("fixture", delete=True)
             self.assertIsNone(credential("fixture"))
+
+    @unittest.skipUnless(os.name == "nt", "Tests the current Windows account protection")
+    def test_refresh_updates_the_same_local_credential(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"CORPS_CONFIG_DIR": temp}):
+            registration = registration_digest(self.config)
+            credential("fixture", value={"access_token": "expired-fixture", "refresh_token": "old-refresh",
+                                         "expires_at": 0, "registration": registration})
+            renewed = {"access_token": "renewed-fixture", "refresh_token": "new-refresh",
+                       "expires_at": 9_000_000_000, "registration": registration}
+            with (
+                patch("_runtime.auth.oauth.oauth_config", return_value=self.config),
+                patch("_runtime.auth.oauth.exchange", return_value=renewed) as refresh,
+            ):
+                self.assertEqual(access_token("fixture", expected_resource=self.config["resource"]), "renewed-fixture")
+                self.assertEqual(access_token("fixture", expected_resource=self.config["resource"]), "renewed-fixture")
+            refresh.assert_called_once_with(self.config, grant_type="refresh_token", refresh_token="old-refresh")
+            self.assertEqual(credential("fixture"), renewed)

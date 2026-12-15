@@ -12,11 +12,12 @@ def add_runtime_path() -> None:
         runtime_dir = Path(__file__).resolve().parents[3] / "_runtime"
         if not runtime_dir.is_dir():
              runtime_dir = Path(__file__).resolve().parents[2] / "_runtime"
-    sys.path.insert(0, str(runtime_dir))
+    sys.path[:0] = [str(runtime_dir), str(runtime_dir.parent)]
 
 add_runtime_path()
 
 from tool_runtime import emit_result, failure, success
+from corps_tools import write_text_file
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Write content to a file.")
@@ -27,7 +28,7 @@ def main() -> None:
     path = Path(str(args.path)).expanduser().resolve()
     try:
         os.makedirs(path.parent, exist_ok=True)
-        path.write_text(args.content, encoding="utf-8")
+        write_text_file(path, args.content)
         emit_result(success("write-file", f"✅ Written to {path} ({len(args.content)} chars)", {
             "path": str(path).replace("\\", "/"),
             "chars": len(args.content)

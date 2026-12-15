@@ -1,141 +1,104 @@
-import importlib
-import os
-import sys
+"""Offline checks for the Corps CLI and its interactive TUI entry point."""
+
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
+import runpy
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, patch
+
+SRC = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SRC))
+
+from tui.chat import ChatCli
 
 
-ROOT = Path(__file__).resolve().parents[1]
-os.environ.setdefault("CORPS_PYTHON_SCRIPTS_DIR", str(ROOT))
-sys.path.insert(0, str(ROOT))
+class ChatCliTest(unittest.TestCase):
+    def make_cli(self):
+        cli = ChatCli.__new__(ChatCli)
+        cli.session = SimpleNamespace(name="session-test")
+        cli.provider = "groq"
+        cli.model = "llama-3.1-8b-instant"
+        cli.console = None
+        cli.command_meta = {}
+        cli.session_manager = None
+        cli.history = None
+        return cli
 
-import chat_cli  # noqa: E402
+    def test_startup_banner_includes_provider_and_model(self):
+        self.assertEqual(self.make_cli()._build_startup_banner(), [
+            "Chat session started: session-test",
+            "Provider: groq",
+            "Model: llama-3.1-8b-instant",
+        ])
 
+    def test_cli_entry_loads_environment_without_loading_tui(self):
+        import env_loader
 
-def make_cli():
-    cli = chat_cli.ChatCli.__new__(chat_cli.ChatCli)
-    cli.session = type("Session", (), {"name": "session-test"})()
-    cli.provider = "groq"
-    cli.model = "llama-3.1-8b-instant"
-    return cli
+        with TemporaryDirectory() as folder:
+            project = Path(folder)
+            with (
+                patch.object(env_loader, "find_project_root", return_value=project) as find,
+                patch.object(env_loader, "load_project_envs") as load,
+                patch.object(sys, "path", list(sys.path)),
+                patch.dict(sys.modules, {"tui.chat": None}),
+            ):
+                runpy.run_path(str(SRC / "main.py"), run_name="corps_test_entry")
+        find.assert_called_once_with(SRC)
+        load.assert_called_once_with(project)
 
+    def test_fallback_input_uses_the_plain_multiline_reader(self):
+        cli = self.make_cli()
+        with patch("builtins.input", return_value="hello world") as read:
+            self.assertEqual(cli._read_input(), "hello world")
+        read.assert_called_once_with(cli._build_prompt_label())
 
-def test_startup_banner_includes_provider_and_model():
-    cli = make_cli()
+    def test_read_multiline_prompt_collects_backslash_continuation(self):
+        calls = []
+        lines = iter(["first line " + chr(92), "second line"])
 
-    banner = cli._build_startup_banner()
+        def read(prompt):
+            calls.append(prompt)
+            return next(lines)
 
-    assert banner == [
-        "Chat session started: session-test",
-        "Provider: groq",
-        "Model: llama-3.1-8b-instant",
-    ]
+        result = self.make_cli()._read_multiline_prompt(read, "session-test > ")
+        self.assertEqual(result, "first line " + chr(92) + chr(10) + "second line")
+        self.assertEqual(calls, ["session-test > ", "... "])
 
+    def test_interactive_chat_uses_the_terminal_entry_point(self):
+        cli = self.make_cli()
+        streams = SimpleNamespace(stdin=SimpleNamespace(isatty=lambda: True),
+                                  stdout=SimpleNamespace(isatty=lambda: True))
+        with (
+            patch("tui.chat.sys", streams),
+            patch("tui.chat._PROMPT_TOOLKIT_AVAILABLE", True),
+            patch("tui.terminal_agent.run_terminal", new_callable=AsyncMock) as terminal,
+            redirect_stdout(StringIO()),
+        ):
+            cli.run()
+        terminal.assert_awaited_once_with(cli)
 
-def test_chat_cli_imports_env_loader_from_repo_module(monkeypatch, tmp_path):
-    import env_loader
+    def test_prompt_session_uses_multiline_and_existing_key_bindings(self):
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.filters import to_filter
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from tui.terminal_draft import DraftPastes
 
-    calls = {}
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+            prompt = self.make_cli()._prompt_session(DraftPastes())
+        self.assertTrue(to_filter(prompt.multiline)())
+        self.assertTrue(prompt.key_bindings.get_bindings_for_keys(("escape", "s")))
+        self.assertTrue(prompt.key_bindings.get_bindings_for_keys(("c-q",)))
 
-    def fake_find_project_root(start=None):
-        return tmp_path
+    def test_chat_orchestrator_defaults_to_five_steps(self):
+        from orchestrator import DPEFOrchestrator
 
-    def fake_load_project_envs(project_root):
-        calls["project_root"] = project_root
-
-    monkeypatch.setattr(env_loader, "find_project_root", fake_find_project_root)
-    monkeypatch.setattr(env_loader, "load_project_envs", fake_load_project_envs)
-
-    importlib.reload(chat_cli)
-
-    assert calls["project_root"] == tmp_path
-
-
-def test_read_multiline_prompt_returns_single_line_when_enter_submits():
-    cli = make_cli()
-    calls = []
-
-    def read_line(prompt: str) -> str:
-        calls.append(prompt)
-        return "hello world"
-
-    result = cli._read_multiline_prompt(read_line, "session-test > ")
-
-    assert result == "hello world"
-    assert calls == ["session-test > "]
-
-
-def test_read_multiline_prompt_collects_backslash_continuation():
-    cli = make_cli()
-    inputs = iter(["first line \\", "second line"])
-    prompts = []
-
-    def read_line(prompt: str) -> str:
-        prompts.append(prompt)
-        return next(inputs)
-
-    result = cli._read_multiline_prompt(read_line, "session-test > ")
-
-    assert result == "first line \\\nsecond line"
-    assert prompts == ["session-test > ", "... "]
-
-
-def test_read_input_uses_prompt_toolkit_as_multiline_editor(monkeypatch):
-    cli = make_cli()
-    monkeypatch.setattr(chat_cli, "_PROMPT_TOOLKIT_AVAILABLE", True)
-    captured = {}
-
-    class FakePromptSession:
-        def __init__(self, multiline=False, key_bindings=None):
-            captured["multiline"] = multiline
-            captured["key_bindings"] = key_bindings
-            captured["prompts"] = []
-
-        def prompt(self, prompt_text):
-            captured["prompts"].append(prompt_text)
-            return "from prompt toolkit"
-
-    monkeypatch.setattr(chat_cli, "PromptSession", lambda **kwargs: FakePromptSession(**kwargs))
-
-    result = cli._read_input()
-
-    assert result == "from prompt toolkit"
-    assert captured["multiline"] is True
-    assert "Alt+S" in captured["prompts"][0]
-    assert "Ctrl+Q" in captured["prompts"][0]
+        self.assertEqual(DPEFOrchestrator(knowledge_store=object()).max_steps, 5)
 
 
-def test_prompt_toolkit_session_uses_multiline_and_alt_s_binding(monkeypatch):
-    cli = make_cli()
-    monkeypatch.setattr(chat_cli, "_PROMPT_TOOLKIT_AVAILABLE", True)
-
-    captured = {}
-
-    class FakePromptSession:
-        def __init__(self, **kwargs):
-            captured.update(kwargs)
-
-        def prompt(self, prompt_text):
-            captured["prompt_text"] = prompt_text
-            return "hello"
-
-    monkeypatch.setattr(chat_cli, "PromptSession", FakePromptSession)
-
-    result = cli._read_input()
-
-    assert result == "hello"
-    assert captured["multiline"] is True
-    assert "Alt+S" in captured["prompt_text"]
-    assert "Ctrl+Q" in captured["prompt_text"]
-    bindings = captured["key_bindings"]
-    assert bindings.get_bindings_for_keys(("escape", "s"))
-    assert bindings.get_bindings_for_keys(("c-q",))
-
-
-def test_chat_orchestrator_defaults_to_five_steps():
-    from orchestrator import DPEFOrchestrator
-
-    orchestrator = DPEFOrchestrator(
-        knowledge_store=type("KnowledgeStore", (), {})(),
-    )
-
-    assert orchestrator.max_steps == 5
+if __name__ == "__main__":
+    unittest.main()

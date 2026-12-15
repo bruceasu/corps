@@ -324,7 +324,7 @@ class LivePiRpcTest(unittest.TestCase):
         from prompt_toolkit.application import create_app_session
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.output import DummyOutput
-        from terminal_agent import terminal_dialog
+        from tui.terminal_agent import terminal_dialog
 
         cases = [
             ("select", ["\r"], "first"), ("select", ["\x1b[B", "\r"], "second"),
@@ -455,7 +455,7 @@ def setup(api):
 
     def test_pasted_drafts_match_pi_editor(self):
         from prompt_toolkit.document import Document
-        from terminal_draft import DraftPastes
+        from tui.terminal_draft import DraftPastes
 
         cases = [
             ("AB", 1, "/tmp/test"), ("草B", 1, "/tmp"), ("AZ", 1, "x\r\n\t\x00y\rz"),
@@ -492,7 +492,7 @@ console.log(JSON.stringify(output));
                 self.assertEqual([draft.text, pastes.expand(draft.text), pastes.expand(continued)], expected)
 
     def test_terminal_theme_catalog_and_palettes_match_pi(self):
-        from chat import ChatCli
+        from tui.chat import ChatCli
         from resources import Resources
         from themes import parse_theme
 
@@ -548,7 +548,7 @@ stopThemeWatcher();
     def test_working_indicator_matches_pi_during_live_updates(self):
         from unittest.mock import Mock, patch
         from prompt_toolkit.formatted_text.utils import fragment_list_to_text
-        from terminal_indicator import WorkingIndicator
+        from tui.terminal_indicator import WorkingIndicator
 
         actions = [
             ["visible", True], ["start"], ["tick"], ["message", "Scanning"], ["tick"],
@@ -592,7 +592,7 @@ console.log(JSON.stringify(snapshots));
                                 input=json.dumps(actions).encode(), capture_output=True, timeout=20)
         self.assertEqual(pi.returncode, 0, pi.stderr.decode(errors="replace"))
         indicator = WorkingIndicator(lambda: None)
-        with patch("terminal_indicator.asyncio.get_running_loop") as loop:
+        with patch("tui.terminal_indicator.asyncio.get_running_loop") as loop:
             schedule = loop.return_value.call_later
             schedule.side_effect = lambda delay, callback: Mock()
             for operation, expected in zip(actions, json.loads(pi.stdout), strict=True):
@@ -626,7 +626,7 @@ console.log(JSON.stringify(snapshots));
         from prompt_toolkit.layout import Window
         from prompt_toolkit.output import DummyOutput
         from _runtime.model_catalog import API_KEYS
-        from terminal_agent import TerminalExtensionView
+        from tui.terminal_agent import TerminalExtensionView
         from themes import builtin_theme
 
         upstream = Path(os.environ["CORPS_PI_CHECKOUT"]) / "packages/coding-agent"
@@ -696,7 +696,7 @@ mode.footerDataProvider.dispose(); console.log(JSON.stringify(trace));
             fixtures = dict.fromkeys(API_KEYS.values(), "")
             fixtures.update(CORPS_CONFIG_DIR=root, FIXTURE_KEY="offline")
             with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()), \
-                    patch("terminal_footer.Path.cwd", return_value=Path(root)), \
+                    patch("tui.terminal_footer.Path.cwd", return_value=Path(root)), \
                     patch.dict(os.environ, fixtures):
                 asyncio.run(exercise())
             self.assertEqual(trace, json.loads(pi.stdout))
@@ -711,7 +711,7 @@ mode.footerDataProvider.dispose(); console.log(JSON.stringify(trace));
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.key_binding import KeyBindings
         from prompt_toolkit.output import DummyOutput
-        from terminal_autocomplete import TerminalAutocomplete
+        from tui.terminal_autocomplete import TerminalAutocomplete
 
         upstream = Path(os.environ["CORPS_PI_CHECKOUT"]) / "packages/coding-agent"
         tokens = ["$", "in$word", "回覆，($事", "回覆・%事", "use [%", "@\"a b", "#1", "%name x", "x/y"]
@@ -789,7 +789,7 @@ console.log(JSON.stringify(trace));
         from types import SimpleNamespace
         from prompt_toolkit.formatted_text.utils import fragment_list_to_text
         from session import ChatSession
-        from terminal_thinking import TerminalThinking
+        from tui.terminal_thinking import TerminalThinking
 
         upstream = Path(os.environ["CORPS_PI_CHECKOUT"]) / "packages/coding-agent"
         script = r"""

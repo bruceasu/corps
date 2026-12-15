@@ -17,6 +17,7 @@ def add_runtime_path() -> None:
 
 add_runtime_path()
 from tool_runtime import emit_result, success, failure, load_json
+from application_paths import application_tool_home
 
 PYTHON_TEMPLATE = r'''
 import argparse
@@ -381,7 +382,7 @@ def main():
 
         if step_node["type"] == "tool" and step.get("toolName"):
             tool_name = step["toolName"]
-            tool_home = tools_dir / tool_name
+            tool_home = application_tool_home(tool_name) or tools_dir / tool_name
             tool_def_path = tool_home / "tool.yaml"
             
             if tool_def_path.is_file():

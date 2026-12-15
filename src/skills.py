@@ -30,6 +30,11 @@ def resolve_skills_dir() -> Path:
 def builtin_skills_dir() -> Path:
     return Path(__file__).resolve().parent / "builtin" / "skills"
 
+def builtin_skill_home(name: str) -> Path | None:
+    native = builtin_skills_dir() / name
+    return native if any((native / filename).is_file()
+                         for filename in ("skill.yaml", "skill.yml", "skill.json", "SKILL.md")) else None
+
 def load_skill_definition(skill_home: Path) -> dict[str, object]:
     yaml_path = None
     for candidate in ("skill.yaml", "skill.yml", "skill.json"):
@@ -96,72 +101,33 @@ def load_skill_bundle(skill_home: Path) -> dict[str, object]:
         "yaml": definition,
     }
 
-def list_skill_definitions(skills_dir: Path) -> list[dict[str, object]]:
+def _list_skills(skills_dir, reader):
     skills: list[dict[str, object]] = []
     seen: set[str] = set()
 
-    # builtin skills first
-    bdir = builtin_skills_dir()
-    if bdir.is_dir():
-        for child in sorted(bdir.iterdir()):
-            if not child.is_dir():
+    for directory in dict.fromkeys((builtin_skills_dir(), skills_dir)):
+        if directory is None or not directory.is_dir():
+            continue
+        for child in sorted(directory.iterdir()):
+            if not child.is_dir() or child.name in seen:
                 continue
             try:
-                definition = load_skill_definition(child)
-                name = str(definition.get("name") or child.name)
-                skills.append(definition)
-                seen.add(name)
+                entry = reader(child)
             except Exception:
                 continue
-
-    if skills_dir.is_dir():
-        for child in sorted(skills_dir.iterdir()):
-            if not child.is_dir():
-                continue
-            name = child.name
-            if name in seen:
-                continue
-            try:
-                definition = load_skill_definition(child)
-                skills.append(definition)
-                seen.add(name)
-            except Exception:
-                continue
+            skills.append(entry)
+            seen.add(child.name)
+            seen.add(str(entry.get("name") or child.name))
 
     return skills
+
+
+def list_skill_definitions(skills_dir: Path) -> list[dict[str, object]]:
+    return _list_skills(skills_dir, load_skill_definition)
+
 
 def list_skill_bundles(skills_dir: Path) -> list[dict[str, object]]:
-    skills: list[dict[str, object]] = []
-    seen: set[str] = set()
-
-    bdir = builtin_skills_dir()
-    if bdir.is_dir():
-        for child in sorted(bdir.iterdir()):
-            if not child.is_dir():
-                continue
-            try:
-                bundle = load_skill_bundle(child)
-                name = str(bundle.get("name") or child.name)
-                skills.append(bundle)
-                seen.add(name)
-            except Exception:
-                continue
-
-    if skills_dir.is_dir():
-        for child in sorted(skills_dir.iterdir()):
-            if not child.is_dir():
-                continue
-            name = child.name
-            if name in seen:
-                continue
-            try:
-                bundle = load_skill_bundle(child)
-                skills.append(bundle)
-                seen.add(name)
-            except Exception:
-                continue
-
-    return skills
+    return _list_skills(skills_dir, load_skill_bundle)
 
 def extract_arg_names(definition: dict[str, object], required_only: bool | None = None) -> list[str]:
     names: list[str] = []
@@ -221,15 +187,14 @@ def build_skill_card(skill: dict[str, object]) -> dict[str, object]:
 def _execute_skill(skill_name: str, args: dict[str, object], confirmed: bool, provider: str, model: str, tools_dir: Path,
                    origin: str = "direct", allowlisted: bool = True, *, tool_enabled=None) -> dict[str, object]:
     # Circular dependency mitigation
-    from tools import execute_external, load_tool_definition, builtin_tools_dir
+    from tools import execute_tool_dispatch
     
     skills_dir = resolve_skills_dir()
     skill_home = skills_dir / skill_name
     if not skill_home.is_dir():
         # Try builtin skills
-        bdir = builtin_skills_dir()
-        alt = bdir / skill_name
-        if alt.is_dir():
+        alt = builtin_skill_home(skill_name)
+        if alt is not None:
             skill_home = alt
         else:
             raise ValueError(f"Unknown skill: {skill_name}")
@@ -246,17 +211,6 @@ def _execute_skill(skill_name: str, args: dict[str, object], confirmed: bool, pr
     def engine_execute_tool(tool_name: str, tool_args: dict[str, Any]) -> Any:
         if tool_enabled is not None and not tool_enabled(tool_name):
             raise ValueError(f"Tool {tool_name} is disabled for this session")
-        tool_home = tools_dir / tool_name
-        if not tool_home.is_dir():
-            # Try builtin tools
-            alt = builtin_tools_dir() / tool_name
-            if alt.is_dir():
-                tool_home = alt
-            else:
-                raise ValueError(f"Unknown tool: {tool_name}")
-        
-        tool_def = load_tool_definition(tool_home)
-        from tools import execute_tool_dispatch
         envelope = execute_tool_dispatch(
             tool_name, tool_args, confirmed, provider, model, tools_dir,
             origin="workflow_agent", allowlisted=True,
@@ -398,9 +352,9 @@ def main() -> None:
             
         skill_home = skills_dir / args.name
         if not skill_home.is_dir():
-            skill_home = builtin_skills_dir() / args.name
+            skill_home = builtin_skill_home(args.name)
             
-        if not skill_home.is_dir():
+        if skill_home is None:
             print(f"Error: Skill '{args.name}' not found.")
             sys.exit(1)
             

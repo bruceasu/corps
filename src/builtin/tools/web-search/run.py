@@ -1,10 +1,7 @@
 import argparse
-import html
 import os
-import re
 import sys
 import urllib.parse
-import urllib.request
 from pathlib import Path
 
 
@@ -20,23 +17,11 @@ def add_runtime_path() -> None:
 add_runtime_path()
 
 from tool_runtime import clamp, emit_result, failure, join_lines, parse_int, success  # noqa: E402
-
-
-RESULT_PATTERN = re.compile(
-    r'<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
-    re.IGNORECASE | re.DOTALL,
-)
+from content_io import duckduckgo_results, fetch_native_page  # noqa: E402
 
 
 def fetch(url: str, max_chars: int) -> str:
-    request = urllib.request.Request(
-        url,
-        headers={"User-Agent": "corps/1.0"},
-        method="GET",
-    )
-    with urllib.request.urlopen(request, timeout=20) as response:
-        charset = response.headers.get_content_charset() or "utf-8"
-        body = response.read().decode(charset, errors="replace")
+    body = fetch_native_page(url)
     body = body.replace("\r\n", "\n").replace("\r", "\n").strip()
     if len(body) <= max_chars:
         return body
@@ -44,15 +29,8 @@ def fetch(url: str, max_chars: int) -> str:
 
 
 def parse_results(html_text: str, limit: int) -> list[str]:
-    lines: list[str] = []
-    for index, match in enumerate(RESULT_PATTERN.finditer(html_text or ""), start=1):
-        if index > max(1, limit):
-            break
-        href = html.unescape(match.group(1))
-        title = re.sub(r"<[^>]+>", " ", html.unescape(match.group(2)))
-        title = re.sub(r"\s+", " ", title).strip()
-        lines.append(f"{index}. {title} | {href}")
-    return lines
+    return [f"{index}. {title} | {href}" for index, (title, href)
+            in enumerate(duckduckgo_results(html_text or "", max(1, limit)), start=1)]
 
 
 def main() -> None:
@@ -71,7 +49,8 @@ def main() -> None:
     if str(args.site).strip():
         effective_query = f"{effective_query} site:{str(args.site).strip()}"
     encoded = urllib.parse.quote_plus(effective_query)
-    html_text = fetch(f"https://html.duckduckgo.com/html/?q={encoded}", 40_000)
+    url = f"https://lite.duckduckgo.com/lite/?q={encoded}"
+    html_text = fetch(url, 40_000)
     limit = clamp(parse_int(args.limit, 5), 1, 10)
     lines = parse_results(html_text, limit)
     if not lines:
@@ -79,6 +58,7 @@ def main() -> None:
             "query": query,
             "site": str(args.site).strip(),
             "limit": limit,
+            "url": url,
             "results": [],
         }))
         return
@@ -88,6 +68,7 @@ def main() -> None:
         "query": query,
         "site": str(args.site).strip(),
         "limit": limit,
+        "url": url,
         "results": lines,
     }))
 

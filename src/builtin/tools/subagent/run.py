@@ -48,18 +48,17 @@ def main() -> None:
     # Setup tool execution for the sub-agent
     # In a standalone tool, we need to import dispatch logic
     from tools import execute_tool_dispatch, resolve_tools_dir
-    from skills import execute_skill, resolve_skills_dir, builtin_skills_dir
+    from skills import execute_skill, resolve_skills_dir, builtin_skill_home
     
     tools_dir = resolve_tools_dir()
     skills_dir = resolve_skills_dir()
-    bskills_dir = builtin_skills_dir()
     
     def execute_tool_func(tool_name: str, tool_args: Dict[str, Any]) -> Any:
         # Check if it's a skill or tool
         is_skill = False
         if (skills_dir / tool_name).is_dir():
             is_skill = True
-        elif bskills_dir and (bskills_dir / tool_name).is_dir():
+        elif builtin_skill_home(tool_name) is not None:
             is_skill = True
             
         if is_skill:

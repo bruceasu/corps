@@ -163,7 +163,8 @@ def rpc_models(active_provider, active_model):
         base, key, ids, oauth = endpoint(provider, configured)
         available = bool(key and os.getenv(key, "").strip())
         if not available and oauth:
-            from auth_cli import credential, oauth_config, registration_digest
+            from _runtime.auth.credential_store import credential
+            from _runtime.auth.oauth import oauth_config, registration_digest
             try:
                 token = credential(provider)
             except (OSError, RuntimeError):

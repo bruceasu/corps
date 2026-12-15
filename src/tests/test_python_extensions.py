@@ -257,8 +257,8 @@ class PythonExtensionTest(unittest.TestCase):
         from prompt_toolkit import PromptSession
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.output import DummyOutput
-        from chat import ChatCli
-        from terminal_agent import run_terminal
+        from tui.chat import ChatCli
+        from tui.terminal_agent import run_terminal
 
         cli = ChatCli("openai", "fixture", self.root / "knowledge", session_manager=self.agent.session_manager)
         cli.persist = False
@@ -314,7 +314,7 @@ class PythonExtensionTest(unittest.TestCase):
         from prompt_toolkit.application import create_app_session
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.output import DummyOutput
-        from terminal_agent import terminal_dialog
+        from tui.terminal_agent import terminal_dialog
 
         async def exercise():
             for mode in ("dumb", "xterm"):
@@ -344,8 +344,8 @@ class PythonExtensionTest(unittest.TestCase):
         from prompt_toolkit.application import create_app_session
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.output import DummyOutput
-        from chat import ChatCli
-        from terminal_agent import run_terminal
+        from tui.chat import ChatCli
+        from tui.terminal_agent import run_terminal
 
         cli = ChatCli("openai", "fixture", self.root / "knowledge", session_manager=self.agent.session_manager)
         cli.use_resources(self.resources)
@@ -458,8 +458,8 @@ class PythonExtensionTest(unittest.TestCase):
         from prompt_toolkit.layout import HSplit
         from prompt_toolkit.output import DummyOutput
         from prompt_toolkit.widgets import TextArea
-        from chat import ChatCli
-        from terminal_agent import run_terminal
+        from tui.chat import ChatCli
+        from tui.terminal_agent import run_terminal
 
         ui = self.resources.ui
         contexts, prompts, opened, disposed, turns, handles = [], [], [], [], [], []
@@ -582,8 +582,8 @@ class PythonExtensionTest(unittest.TestCase):
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.layout import BufferControl, HSplit, Window
         from prompt_toolkit.output import DummyOutput
-        from chat import ChatCli
-        from terminal_agent import run_terminal
+        from tui.chat import ChatCli
+        from tui.terminal_agent import run_terminal
 
         contexts, installed, disposed, prompts, turns = [], [], [], [], []
 
@@ -707,8 +707,8 @@ class PythonExtensionTest(unittest.TestCase):
         from prompt_toolkit.application import create_app_session
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.output import DummyOutput
-        from chat import ChatCli
-        from terminal_agent import run_terminal
+        from tui.chat import ChatCli
+        from tui.terminal_agent import run_terminal
 
         ui = self.resources.ui
         self.assertIsNone(ui.on_terminal_input(lambda _: self.fail("Headless input"))())
@@ -817,8 +817,8 @@ class PythonExtensionTest(unittest.TestCase):
 
     def test_hidden_thinking_pages_and_discards_superseded_attempts(self):
         from prompt_toolkit.formatted_text.utils import fragment_list_to_text
-        from chat import ChatCli
-        from terminal_thinking import TerminalThinking
+        from tui.chat import ChatCli
+        from tui.terminal_thinking import TerminalThinking
 
         cli = ChatCli("openai", "fixture", self.root / "knowledge", session_manager=self.agent.session_manager)
         panel = cli._terminal_thinking = TerminalThinking(cli, Mock())
@@ -848,8 +848,8 @@ class PythonExtensionTest(unittest.TestCase):
         from prompt_toolkit.application import create_app_session
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.output import DummyOutput
-        from chat import ChatCli
-        from terminal_agent import run_terminal
+        from tui.chat import ChatCli
+        from tui.terminal_agent import run_terminal
 
         ui = self.resources.ui
         self.assertIsNone(ui.set_hidden_thinking_label("headless"))
@@ -943,8 +943,8 @@ class PythonExtensionTest(unittest.TestCase):
         from prompt_toolkit.application import create_app_session
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.output import DummyOutput
-        from chat import ChatCli
-        from terminal_agent import run_terminal
+        from tui.chat import ChatCli
+        from tui.terminal_agent import run_terminal
 
         ui = self.resources.ui
         self.assertIsNone(ui.set_working_message())
@@ -1041,8 +1041,8 @@ class PythonExtensionTest(unittest.TestCase):
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.layout import Window
         from prompt_toolkit.output import DummyOutput
-        from chat import ChatCli
-        from terminal_agent import run_terminal
+        from tui.chat import ChatCli
+        from tui.terminal_agent import run_terminal
 
         ui = self.resources.ui
         cli = ChatCli("openai", "fixture", self.root / "knowledge", session_manager=self.agent.session_manager)
@@ -1111,7 +1111,7 @@ class PythonExtensionTest(unittest.TestCase):
     def test_sdk_tool_expansion_and_preview_lengths(self):
         from io import StringIO
         from rich.console import Console
-        from chat import ChatCli
+        from tui.chat import ChatCli
 
         ui = self.resources.ui
         self.assertFalse(ui.get_tools_expanded())
@@ -1146,8 +1146,8 @@ class PythonExtensionTest(unittest.TestCase):
         from prompt_toolkit.application import create_app_session
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.output import DummyOutput
-        from chat import ChatCli
-        from terminal_agent import run_terminal
+        from tui.chat import ChatCli
+        from tui.terminal_agent import run_terminal
 
         cli = ChatCli("openai", "fixture", self.root / "knowledge", session_manager=self.agent.session_manager)
         cli.history = None
@@ -1245,8 +1245,8 @@ class PythonExtensionTest(unittest.TestCase):
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.layout import FormattedTextControl, Window
         from prompt_toolkit.output import DummyOutput
-        from chat import ChatCli
-        from terminal_agent import run_terminal
+        from tui.chat import ChatCli
+        from tui.terminal_agent import run_terminal
 
         cli = ChatCli("openai", "fixture", self.root / "knowledge", session_manager=self.agent.session_manager)
         cli.use_resources(self.resources)
@@ -1387,8 +1387,8 @@ class PythonExtensionTest(unittest.TestCase):
         from prompt_toolkit.document import Document
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.output import DummyOutput
-        from chat import ChatCli
-        from terminal_agent import run_terminal
+        from tui.chat import ChatCli
+        from tui.terminal_agent import run_terminal
 
         calls, delayed, built, prompts, turns = [], [], [], [], []
         closing = []
@@ -1529,7 +1529,7 @@ class PythonExtensionTest(unittest.TestCase):
 
     def test_footer_follows_worktree_head_and_releases_branch_listeners(self):
         from types import SimpleNamespace
-        from terminal_footer import FooterData
+        from tui.terminal_footer import FooterData
 
         metadata = self.root / "metadata"
         checkout = self.root / "checkout"
@@ -1568,13 +1568,13 @@ class PythonExtensionTest(unittest.TestCase):
                 data._close()
                 await asyncio.gather(data._watcher, return_exceptions=True)
             self.assertTrue(data._watcher.cancelled())
-        with patch("terminal_footer.Path.cwd", return_value=checkout):
+        with patch("tui.terminal_footer.Path.cwd", return_value=checkout):
             asyncio.run(scenario())
 
     def test_replacing_a_draft_retires_markers_and_preserves_undo(self):
         from prompt_toolkit.buffer import Buffer
         from prompt_toolkit.document import Document
-        from terminal_draft import DraftPastes
+        from tui.terminal_draft import DraftPastes
 
         pastes = DraftPastes()
         body = "x" * 1001
@@ -1600,8 +1600,8 @@ class PythonExtensionTest(unittest.TestCase):
         from prompt_toolkit.history import InMemoryHistory
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.output import DummyOutput
-        from chat import ChatCli
-        from terminal_agent import run_terminal
+        from tui.chat import ChatCli
+        from tui.terminal_agent import run_terminal
 
         cli = ChatCli("openai", "fixture", self.root / "knowledge", session_manager=self.agent.session_manager)
         cli.history = InMemoryHistory()
@@ -1663,7 +1663,7 @@ class PythonExtensionTest(unittest.TestCase):
         from prompt_toolkit.application import create_app_session
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.output import DummyOutput
-        from terminal_agent import terminal_dialog
+        from tui.terminal_agent import terminal_dialog
 
         editor = self.root / "fixture editor.py"
         editor.write_text("from pathlib import Path\nimport sys\np = Path(sys.argv[1])\n"

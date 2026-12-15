@@ -70,7 +70,7 @@ def start_agent(args, parser):
         if not name:
             if args.output_mode or args.print_mode:
                 parser.error("Supply a saved session name with --resume in non-interactive modes")
-            from session_picker import choose_session
+            from tui.session_picker import choose_session
             name = choose_session(manager.list_sessions())
             if name is None:
                 return
@@ -96,7 +96,7 @@ def start_agent(args, parser):
             provider, model = chosen["provider"], chosen["modelId"]
     mode = args.output_mode or ("text" if args.print_mode else None)
     if mode is None:
-        from chat import ChatCli
+        from tui.chat import ChatCli
         cli = ChatCli(provider, model, knowledge_dir or Path.home() / ".config" / "corps" / "knowledge", args.system, session_manager=manager)
         cli.persist = not args.no_session
         if args.no_session:
@@ -260,7 +260,7 @@ def main():
         prompt = " ".join(args.prompt).strip()
         if not prompt:
             # Fallback to interactive chat if no prompt provided
-            from chat import ChatCli
+            from tui.chat import ChatCli
             knowledge_dir_val = getattr(args, "knowledge_dir", None)
             knowledge_dir = Path(knowledge_dir_val) if knowledge_dir_val else Path.home() / ".config" / "corps" / "knowledge"
             cli = ChatCli(args.provider, args.model, knowledge_dir, args.system)

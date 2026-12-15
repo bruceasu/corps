@@ -10,56 +10,13 @@ def add_runtime_path() -> None:
         runtime_dir = Path(scripts_dir).resolve() / "_runtime"
     else:
         runtime_dir = Path(__file__).resolve().parents[3] / "_runtime"
-    sys.path.insert(0, str(runtime_dir))
+    sys.path[:0] = [str(runtime_dir), str(runtime_dir.parent)]
 
 
 add_runtime_path()
 
+from corps_tools import list_files
 from tool_runtime import clamp, emit_result, failure, join_lines, parse_int, success  # noqa: E402
-
-
-def normalize_pattern(pattern: str) -> str:
-    clean = (pattern or "").strip().lstrip("\\").rstrip("$")
-    if not clean or clean == "*":
-        return "*"
-    if clean.startswith("."):
-        return f"*{clean}"
-    if not any(char in clean for char in "*?[]"):
-        return f"*{clean}*"
-    return clean
-
-
-def list_files(root: Path, pattern: str, limit: int) -> list[str]:
-    resolved: list[str] = []
-    clean_pattern = normalize_pattern(pattern)
-    if clean_pattern == "*":
-        iterator = root.rglob("*")
-    else:
-        iterator = root.rglob(clean_pattern)
-
-    for path in iterator:
-        if not path.is_file():
-            continue
-        rel_path = str(path.relative_to(root)).replace("\\", "/")
-        if clean_pattern != "*" and not any(char in clean_pattern for char in "*?[]"):
-            if clean_pattern.strip("*").lower() not in rel_path.lower():
-                continue
-        resolved.append(rel_path)
-        if len(resolved) >= limit:
-            break
-
-    if not resolved and clean_pattern != "*":
-        needle = clean_pattern.replace("*", "").lower()
-        for path in root.rglob("*"):
-            if not path.is_file():
-                continue
-            rel_path = str(path.relative_to(root)).replace("\\", "/")
-            if needle in rel_path.lower():
-                resolved.append(rel_path)
-                if len(resolved) >= limit:
-                    break
-
-    return sorted(resolved)
 
 
 def main() -> None:

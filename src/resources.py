@@ -244,7 +244,7 @@ class Resources:
         self.no_builtin_tools = no_builtin and self.tool_allowlist is None
 
     def tool_enabled(self, name):
-        from tools import builtin_tools_dir
+        from tools import builtin_tool_home
 
         if self.no_tools or name in self.excluded_tools:
             return False
@@ -254,7 +254,7 @@ class Resources:
             return False
         if self.tool_allowlist is not None:
             return name in self.tool_allowlist
-        builtin = (builtin_tools_dir() / name).is_dir()
+        builtin = builtin_tool_home(name) is not None
         return not builtin or (not self.no_builtin_tools and (self.default_tools is None or name in self.default_tools))
 
     def packages(self):

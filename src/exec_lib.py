@@ -17,7 +17,7 @@ class ExecManager:
 
     def execute_prompt(self, prompt: str, provider: Optional[str] = None, model: Optional[str] = None, system: Optional[str] = None):
         provider = provider or os.getenv("CORPS_PROVIDER", "openai")
-        model = model or os.getenv("CORPS_MODEL", "gpt-4o-mini")
+        model = model or os.getenv("CORPS_MODEL", "gpt-6-luna")
         
         if self.console:
             self.console.print("\n[italic dim]Thinking...[/]")

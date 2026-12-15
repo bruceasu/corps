@@ -1,7 +1,6 @@
 import argparse
 import os
 import sys
-import urllib.request
 from pathlib import Path
 
 
@@ -17,18 +16,11 @@ def add_runtime_path() -> None:
 add_runtime_path()
 
 from tool_runtime import emit_result, failure, parse_int, success, truncate_text  # noqa: E402
+from content_io import fetch_native_page  # noqa: E402
 
 
 def fetch(url: str, max_chars: int) -> tuple[str, bool]:
-    request = urllib.request.Request(
-        url,
-        headers={"User-Agent": "corps/1.0"},
-        method="GET",
-    )
-    with urllib.request.urlopen(request, timeout=20) as response:
-        charset = response.headers.get_content_charset() or "utf-8"
-        body = response.read().decode(charset, errors="replace")
-    return truncate_text(body, max_chars)
+    return truncate_text(fetch_native_page(url), max_chars)
 
 
 def main() -> None:

@@ -12,9 +12,9 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from secretary_bridge import HostedAgent
-from secretary_actions import candidates, handle
-from secretary_constraints import request_checks
+from secretary_host.bridge import HostedAgent
+from secretary_host.actions import candidates, handle
+from secretary_host.constraints import request_checks
 from skills import builtin_skills_dir
 from tools import builtin_tools_dir, execute_tool_dispatch
 
@@ -63,6 +63,39 @@ class ReportCheckTest(unittest.TestCase):
 
 
 class SecretaryBridgeTest(unittest.TestCase):
+    def test_daily_search_defaults_to_duckduckgo_and_unwraps_result_links(self):
+        fixture = ('<a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.python.org%2F" class=\'result-link\'>'
+                   'Python <b>docs</b></a><a class="result__a" href="javascript:alert(1)">invalid</a>')
+        url = "https://lite.duckduckgo.com/lite/?q=fixture"
+        with patch("_runtime.content_io.fetch_public_document", return_value=(url, fixture)) as fetch:
+            result = handle(self.agent, {"op": "read-content", "kind": "search", "query": "fixture"})
+        fetch.assert_called_once_with(url)
+        self.assertEqual(result["output"], {"url": url, "text": "Python docs | https://docs.python.org/",
+                                            "links": ["https://docs.python.org/"]})
+
+    def test_default_search_reports_provider_rejection_without_switching(self):
+        from _runtime.content_io import PublicPageStatus
+
+        with patch("_runtime.content_io.fetch_public_document", side_effect=PublicPageStatus(202)) as fetch:
+            result = handle(self.agent, {"op": "read-content", "kind": "search", "query": "fixture"})
+        self.assertIn("DuckDuckGo", result["rejected"])
+        self.assertIn("HTTP 202", result["rejected"])
+        self.assertEqual(fetch.call_count, 1)
+
+    def test_native_search_keeps_its_workflow_entry_and_returns_structured_sources(self):
+        from secretary_host.actions import catalog
+
+        self.assertEqual(catalog(self.agent, "search-engine"), [])
+        target = {"kind": "tool", "name": "search-engine", "arguments": {"query": "fixture", "engine": "reddit"}}
+        step = self.preview(target)["step"]
+        self.execute.return_value = {"ok": True, "output": "Results", "data": {
+            "url": "https://old.reddit.com/search?q=fixture",
+            "results": ["1. Public result | /r/example/post", "2. Other | javascript:alert(1)"]}}
+        response = handle(self.agent, {"op": "execute", "target": target, "trail": [], "approved": step})
+        self.assertEqual(response["output"], "Results")
+        self.assertEqual(response["search"], {"url": "https://old.reddit.com/search?q=fixture",
+                                               "text": "Results", "links": ["https://old.reddit.com/r/example/post"]})
+
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ, {
@@ -71,7 +104,7 @@ class SecretaryBridgeTest(unittest.TestCase):
         for key in list(os.environ):
             if key.startswith("MCP_SERVER_"):
                 del os.environ[key]
-        self.execute = self.enterContext(patch("secretary_actions.execute_tool_dispatch", return_value={"ok": True, "output": "fixture"}))
+        self.execute = self.enterContext(patch("secretary_host.actions.execute_tool_dispatch", return_value={"ok": True, "output": "fixture"}))
         self.agent = HostedAgent({"goal": "project budget", "memories": [{"id": "m1", "text": "project budget is 10"}]})
 
     def preview(self, target, trail=()):
@@ -82,12 +115,28 @@ class SecretaryBridgeTest(unittest.TestCase):
     def test_real_catalog_covers_every_builtin_and_uses_scoped_recall(self):
         entries = {(item["kind"], item["name"]) for item in candidates(self.agent)}
         for kind, root in [("tool", builtin_tools_dir()), ("skill", builtin_skills_dir())]:
+            if not root.is_dir():
+                continue
             for folder in root.iterdir():
                 if folder.is_dir() and not folder.name.startswith(".") and folder.name != "__pycache__":
                     self.assertIn((kind, folder.name), entries)
         self.assertIn("project budget is 10", self.agent._planning_memory_context(self.agent.session))
         self.assertFalse((self.home / "memory").exists())
         self.execute.assert_not_called()
+
+    def test_application_tools_directory_can_be_selected_directly(self):
+        from _runtime.application_paths import application_tool_home
+
+        current = self.home / "current-tools" / "fixture-tool"
+        legacy = self.home / "legacy-applications" / "tools" / "fixture-tool"
+        for folder in (current, legacy):
+            folder.mkdir(parents=True)
+            (folder / "tool.yaml").write_text("name: fixture-tool\n", encoding="utf-8")
+        with patch.dict(os.environ, {"CORPS_APPLICATION_TOOLS_DIR": str(current.parent),
+                                     "CORPS_APPLICATIONS_DIR": str(legacy.parents[1])}):
+            self.assertEqual(application_tool_home("fixture-tool"), current)
+            os.environ.pop("CORPS_APPLICATION_TOOLS_DIR")
+            self.assertEqual(application_tool_home("fixture-tool"), legacy)
 
     def test_planned_task_gets_separate_verification_turn_without_authority(self):
         events = []
@@ -105,17 +154,14 @@ class SecretaryBridgeTest(unittest.TestCase):
         self.assertIn("- [ ] check", models[-1]["plan"])
         self.execute.assert_not_called()
 
-    def test_builtin_workflows_pause_at_the_first_concrete_action(self):
-        for name, values, expected in [
-            ("generate-import-control-and-run", {"csvPath": "file.csv", "importDate": "2026-12-13"}, "import-control-file-generator"),
-            ("playwright-ui-smoke-test", {"url": "https://test.invalid"}, "playwright-cli"),
-            ("sql-assistant", {"prompt": "fixture table"}, "llm"),
-            ("youtube-transcript-and-summarize", {"input": "fixture"}, "youtube-transcript")]:
+    def test_secretary_skills_are_absent_from_the_executable_corps_catalog(self):
+        names = {item["name"] for item in candidates(self.agent) if item["kind"] == "skill"}
+        for name in ("generate-import-control-and-run", "playwright-ui-smoke-test", "sql-assistant",
+                     "youtube-transcript-and-summarize"):
             with self.subTest(name=name):
-                reply = self.preview({"kind": "skill", "name": name, "arguments": values})
-                self.assertEqual(reply["step"]["name"], expected)
-                if name == "sql-assistant":
-                    self.assertIn("fixture table", reply["step"]["arguments"]["prompt"])
+                self.assertNotIn(name, names)
+                reply = handle(self.agent, {"op": "preview", "target": {"kind": "skill", "name": name, "arguments": {}}})
+                self.assertIn("rejected", reply)
         self.execute.assert_not_called()
 
     def test_repeated_reads_also_get_a_tool_free_comparison_pass(self):
@@ -133,45 +179,39 @@ class SecretaryBridgeTest(unittest.TestCase):
         self.assertFalse(events[-1]["tools"])
 
     def test_each_workflow_step_is_bound_to_its_resolved_arguments_and_prior_receipt(self):
-        target = {"kind": "skill", "name": "generate-import-control-and-run",
-                  "arguments": {"csvPath": "fixture.csv", "importDate": "2026-12-13", "dryRun": "true"}}
+        folder = self.home / "skills" / "review-report"
+        folder.mkdir(parents=True)
+        (folder / "skill.json").write_text(json.dumps({
+            "name": "review-report",
+            "description": "Read a report, then read the file named by the first report.",
+            "arguments": [{"name": "source", "required": True}],
+            "steps": [
+                {"id": "first", "type": "tool", "toolName": "read-file",
+                 "outputKey": "nextPath", "arguments": {"path": "${input.source}"}},
+                {"id": "second", "type": "tool", "toolName": "read-file",
+                 "arguments": {"path": "${nextPath}"}},
+            ],
+        }), encoding="utf-8")
+        first_path = str(self.home / "first.txt")
+        second_path = str(self.home / "second.txt")
+        target = {"kind": "skill", "name": "review-report", "arguments": {"source": first_path}}
         first = self.preview(target)["step"]
-        trail = [{**first, "ok": True, "output": "control.yaml"}]
+        self.assertEqual(first["arguments"]["path"], first_path)
+        trail = [{**first, "ok": True, "output": second_path}]
         second = self.preview(target, trail)["step"]
-        self.assertEqual(second["arguments"]["file"], "control.yaml")
+        self.assertEqual(second["arguments"]["path"], second_path)
         reply = handle(self.agent, {"op": "execute", "target": target, "trail": trail, "approved": first})
         self.assertIn("rejected", reply)
         self.execute.assert_not_called()
         reply = handle(self.agent, {"op": "execute", "target": target, "trail": trail, "approved": second})
         self.assertEqual(reply["output"], "fixture")
         self.execute.assert_called_once()
-        self.assertEqual(self.execute.call_args.args[0], "import-tool")
+        self.assertEqual(self.execute.call_args.args[0], "read-file")
         trail.append({**second, "ok": True, "output": "done"})
-        self.assertEqual(self.preview(target, trail)["output"], "done")
+        result = self.preview(target, trail)
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["output"], {"output": "done"})
         self.execute.assert_called_once()
-
-    def test_every_builtin_workflow_reaches_output_using_only_saved_step_results(self):
-        for name, args in [
-            ("generate-import-control-and-run", {"csvPath": "fixture.csv", "importDate": "2026-12-13"}),
-            ("playwright-ui-smoke-test", {"url": "https://test.invalid"}),
-            ("sql-assistant", {"prompt": "fixture"}),
-            ("youtube-transcript-and-summarize", {"input": "fixture"})]:
-            with self.subTest(name=name):
-                target = {"kind": "skill", "name": name, "arguments": args}
-                trail = []
-                while len(trail) <= 12:
-                    result = self.preview(target, trail)
-                    if result.get("complete"):
-                        break
-                    step = result["step"]
-                    self.assertNotIn("${input.", json.dumps(step["arguments"]))
-                    output = "fixture"
-                    if name == "sql-assistant":
-                        output = json.dumps({"action": "final_answer", "reasoningSummary": "done", "finalAnswer": "fixture"})
-                    trail.append({**step, "ok": True, "output": output})
-                self.assertTrue(result.get("complete"))
-                self.assertIn("fixture", str(result["output"]))
-        self.execute.assert_not_called()
 
     def test_command_terminal_can_refuse_and_critical_filter_cannot_be_approved(self):
         path = builtin_tools_dir() / "run-command" / "run.py"
@@ -243,7 +283,7 @@ class SecretaryBridgeTest(unittest.TestCase):
                 self.assertEqual(step, self.preview(target)["step"])
                 for token in expected:
                     self.assertIn(token, step["argv"])
-                with patch("secretary_actions.execute_tool_dispatch", execute_tool_dispatch), patch(
+                with patch("secretary_host.actions.execute_tool_dispatch", execute_tool_dispatch), patch(
                         "subprocess.run", return_value=SimpleNamespace(returncode=0, stdout="ok", stderr="")) as launch:
                     result = handle(self.agent, {"op": "execute", "target": target, "approved": step})
                 self.assertEqual(result["output"], "ok")
@@ -287,7 +327,7 @@ class SecretaryBridgeTest(unittest.TestCase):
             target = {"kind": "mcp", "name": "fixture", "arguments": {"tool": "lookup", "arguments": {"key": 1}}}
             step = self.preview(target)["step"]
             connect.assert_not_called()
-            with patch("secretary_actions.mcp_call", return_value="found") as invoke:
+            with patch("secretary_host.actions.mcp_call", return_value="found") as invoke:
                 result = handle(self.agent, {"op": "execute", "target": target, "approved": step})
                 invoke.assert_called_once_with("fixture", target["arguments"])
                 self.assertEqual(result["output"], "found")

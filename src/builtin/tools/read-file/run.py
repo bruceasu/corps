@@ -10,12 +10,13 @@ def add_runtime_path() -> None:
         runtime_dir = Path(scripts_dir).resolve() / "_runtime"
     else:
         runtime_dir = Path(__file__).resolve().parents[3] / "_runtime"
-    sys.path.insert(0, str(runtime_dir))
+    sys.path[:0] = [str(runtime_dir), str(runtime_dir.parent)]
 
 
 add_runtime_path()
 
 from tool_runtime import emit_result, failure, parse_int, success, truncate_text  # noqa: E402
+from corps_tools import file_bytes  # noqa: E402
 
 
 def main() -> None:
@@ -30,7 +31,7 @@ def main() -> None:
         raise SystemExit(1)
 
     max_chars = max(1, parse_int(args.max_chars, 8000))
-    content = path.read_text(encoding="utf-8", errors="replace")
+    content = file_bytes(path).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     truncated_content, truncated = truncate_text(content, max_chars)
     emit_result(success("read-file", truncated_content, {
         "path": str(path).replace("\\", "/"),

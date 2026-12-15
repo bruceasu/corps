@@ -14,8 +14,8 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from _runtime.context import compact
-from _runtime.anthropic_native import anthropic_request, anthropic_response
-from _runtime.gemini_native import gemini_request, gemini_response
+from _runtime.clients.anthropic import anthropic_request, anthropic_response
+from _runtime.clients.gemini import gemini_request, gemini_response
 from _runtime.llm_runtime import LlmErrorKind, LlmInvocationError, LlmMessage, LlmRequest, LlmResult, LlmToolCall, \
     StructuredOutputContract, _read_native_stream, generate_llm_text, invoke_structured_llm
 from _runtime.turn_control import TurnControl
@@ -213,7 +213,7 @@ class PiRuntimeTest(unittest.TestCase):
         from prompt_toolkit import PromptSession
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.output import DummyOutput
-        from session_picker import pick_from_names
+        from tui.session_picker import pick_from_names
 
         for text, expected in (("old\r", "project-old"), ("zzz\x03", None), ("\x1b", None)):
             with self.subTest(text=text), create_pipe_input() as pipe:
@@ -241,9 +241,9 @@ class PiRuntimeTest(unittest.TestCase):
         from prompt_toolkit.application import create_app_session
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.output import DummyOutput
-        from chat import ChatCli
-        from terminal_agent import run_terminal
-        import session_picker
+        from tui.chat import ChatCli
+        from tui.terminal_agent import run_terminal
+        from tui import session_picker
 
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -289,13 +289,13 @@ class PiRuntimeTest(unittest.TestCase):
             with patch.dict(os.environ, {"TERM": "dumb"}), create_pipe_input() as pipe, \
                  create_app_session(input=pipe, output=TerminalOutput()), \
                  patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stdout, "isatty", return_value=True), \
-                 patch("session_picker.pick_from_names", side_effect=choose):
+                 patch("tui.session_picker.pick_from_names", side_effect=choose):
                 asyncio.run(scenario(pipe))
             self.assertEqual(cli.session.name, "project-old")
             self.assertEqual(callback_threads, [ui_thread])
 
     def test_clipboard_image_is_only_attached_when_its_draft_marker_is_submitted(self):
-        from chat import ChatCli
+        from tui.chat import ChatCli
         from prompt_toolkit.buffer import Buffer
         try:
             from PIL import Image
@@ -579,15 +579,15 @@ class PiRuntimeTest(unittest.TestCase):
 
     def test_model_listing_only_exposes_public_fields_and_locally_usable_accounts(self):
         from _runtime.model_catalog import rpc_model, rpc_models
-        from auth_cli import registration_digest
+        from _runtime.auth.oauth import registration_digest
         provider = {"baseUrl": "https://example.invalid/v1", "apiKeyEnv": "FIXTURE_KEY", "models": ["one"],
                     "headers": {"Authorization": "hidden-header"}}
         account = {"baseUrl": "https://oauth.invalid/v1", "models": [{"id": "two", "token": "hidden-model"}], "oauth": {}}
         providers = {"fixture": provider, "signed": account}
         with patch.dict(os.environ, {"FIXTURE_KEY": "hidden-key"}, clear=True), \
                 patch("_runtime.model_catalog.configured_providers", return_value=providers), \
-                patch("auth_cli.credential") as token, patch("auth_cli.oauth_config", return_value={"resource": account["baseUrl"]}), \
-                patch("auth_cli.access_token", side_effect=AssertionError("listing must not refresh credentials")):
+                patch("_runtime.auth.credential_store.credential") as token, patch("_runtime.auth.oauth.oauth_config", return_value={"resource": account["baseUrl"]}), \
+                patch("_runtime.auth.oauth.access_token", side_effect=AssertionError("listing must not refresh credentials")):
             token.return_value = None
             self.assertEqual([m["id"] for m in rpc_models("signed", "two")], ["one"])
             token.return_value = {"registration": "previous", "refresh_token": "hidden-refresh"}
@@ -865,8 +865,8 @@ class PiRuntimeTest(unittest.TestCase):
             from prompt_toolkit.output import DummyOutput
         except ImportError:
             self.skipTest("prompt_toolkit is unavailable in this interpreter")
-        from chat import ChatCli
-        from terminal_agent import run_terminal
+        from tui.chat import ChatCli
+        from tui.terminal_agent import run_terminal
 
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

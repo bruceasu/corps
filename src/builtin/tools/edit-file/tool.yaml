@@ -1,5 +1,5 @@
 name: edit-file
-description: Replace old_text with new_text in a file (first occurrence).
+description: Back up the original file, then replace the first occurrence of old_text with new_text.
 autoExecuteAllowed: true
 tool:
   type: external-command

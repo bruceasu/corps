@@ -215,6 +215,7 @@ def main() -> None:
                 "query": query,
                 "engine": engine,
                 "limit": limit,
+                "url": url,
                 "results": [],
             }))
             return
@@ -224,6 +225,7 @@ def main() -> None:
             "query": query,
             "engine": engine,
             "limit": limit,
+            "url": url,
             "results": results,
         }))
 
